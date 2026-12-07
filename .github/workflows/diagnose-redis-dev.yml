@@ -76,13 +76,38 @@ jobs:
         print('celery connection_for_write hostname:', conn.hostname)
         print('celery connection_for_write transport_cls:', conn.transport_cls)
         " < /dev/null
-        echo "--- fresh process: does .delay() itself actually work, right now? ---"
+        echo "--- single-process trace: pool, producer, channel, then .delay() ---"
         docker compose exec -T paai_api uv run python -c "
+        from config.celery import celery_app
+        print('1) app.conf.broker_url:', celery_app.conf.broker_url)
+
+        conn1 = celery_app.connection_for_write()
+        print('2) connection_for_write() hostname/port:', conn1.hostname, conn1.port)
+        conn1.connect()
+        print('2b) connection_for_write().connect() SUCCEEDED')
+
+        pool = celery_app.pool
+        print('3) app.pool:', pool, 'limit:', pool.limit)
+        pool_conn = pool.acquire(block=True)
+        print('3b) pool connection hostname/port:', pool_conn.hostname, pool_conn.port)
+        pool_conn.connect()
+        print('3c) pool connection .connect() SUCCEEDED')
+
+        producer_pool = celery_app.amqp.producer_pool
+        print('4) producer_pool:', producer_pool, 'limit:', producer_pool.limit)
+        producer = producer_pool.acquire(block=True)
+        print('4b) producer.connection hostname/port:', producer.connection.hostname, producer.connection.port)
+        try:
+            ch = producer.channel
+            print('4c) producer.channel SUCCEEDED:', ch)
+        except Exception as e:
+            print('4c) producer.channel FAILED:', repr(e))
+
         from tasks.fax_processing import process_inbound_fax
         try:
             result = process_inbound_fax.delay(999999999)
-            print('DELAY SUCCEEDED, task id:', result.id)
+            print('5) DELAY SUCCEEDED, task id:', result.id)
         except Exception as e:
-            print('DELAY FAILED:', repr(e))
+            print('5) DELAY FAILED:', repr(e))
         " < /dev/null
         EOF
