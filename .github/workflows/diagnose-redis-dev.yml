@@ -132,4 +132,43 @@ jobs:
             print('from dependencies.ai import get_llm FAILED:', repr(e))
         " < /dev/null
         done
+        echo "--- verify fax 8 / draft request 40 data directly, bypassing auth ---"
+        docker compose exec -T paai_api uv run python -c "
+        import asyncio
+
+        from config.settings import Settings
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+        from dao import AmbulanceRequestDAO, IncomingFaxDAO
+        from services.aws.actions import S3Actions
+
+        settings = Settings.load()
+
+        async def _check():
+            engine = create_async_engine(settings.database_settings.url())
+            session_maker = async_sessionmaker(bind=engine, expire_on_commit=False)
+            async with session_maker() as session:
+                fax_dao = IncomingFaxDAO(session)
+                request_dao = AmbulanceRequestDAO(session)
+
+                fax = await fax_dao.get_by_id(8)
+                print('fax.id:', fax.id)
+                print('fax.status:', fax.status)
+                print('fax.request_id:', fax.request_id)
+                print('fax.from_number:', fax.from_number)
+                print('fax.s3_key:', fax.s3_key)
+                if fax.s3_key:
+                    url = S3Actions().get_presigned_url(key=fax.s3_key)
+                    print('presigned download_url resolves:', bool(url))
+
+                req = await request_dao.get_by_id(request_id=40)
+                print('request.id:', req.id)
+                print('request.status:', req.status)
+                print('request.patient_first_name:', req.patient_first_name)
+                print('request.patient_last_name:', req.patient_last_name)
+                print('request.primary_diagnosis:', req.primary_diagnosis)
+            await engine.dispose()
+
+        asyncio.run(_check())
+        " < /dev/null
         EOF
