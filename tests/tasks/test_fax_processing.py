@@ -13,6 +13,8 @@ tests assert the tasks are bound directly to celery_app instead,
 which removes the ambiguity regardless of import order elsewhere.
 """
 
+import sys
+
 from config.celery import celery_app
 from tasks.expiration_reminders import check_expiration_reminders
 from tasks.fax_processing import process_inbound_fax
@@ -34,3 +36,22 @@ class TestTaskAppBinding:
 
     def test_deactivate_unapproved_providers_bound_to_configured_app(self):
         assert deactivate_unapproved_providers.app is celery_app
+
+
+class TestDependenciesAiWarmedUp:
+    """Regression test for the dependencies.ai cold-import fork bug.
+
+    Importing tasks.fax_processing (what config.celery's `imports`
+    config loads at worker boot, in the MainProcess's main thread,
+    before any forking or threading) must resolve dependencies.ai
+    eagerly - not leave it for AIExtractionService's own lazy import
+    to attempt for the first time later, from the extra thread
+    create_draft_request_from_fax runs in, inside an already-forked
+    worker child. That combination (forked child, new thread, cold
+    import) was observed to deterministically raise
+    ModuleNotFoundError: No module named 'dependencies' on Dev, despite
+    the identical import succeeding from a fresh, unforked process.
+    """
+
+    def test_dependencies_ai_already_in_sys_modules(self):
+        assert 'dependencies.ai' in sys.modules
