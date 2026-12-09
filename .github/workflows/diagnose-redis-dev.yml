@@ -112,8 +112,8 @@ jobs:
         " < /dev/null
         echo "--- compare sys.path/cwd/import between paai_api and celery_worker ---"
         for svc in paai_api celery_worker; do
-          echo "=== \$svc ==="
-          docker compose exec -T \$svc uv run python -c "
+          echo "=== $svc ==="
+          docker compose exec -T $svc uv run python -c "
         import os, sys
         print('cwd:', os.getcwd())
         print('argv0:', sys.argv[0] if sys.argv else None)
