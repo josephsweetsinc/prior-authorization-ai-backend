@@ -4,9 +4,9 @@ import asyncio
 import concurrent.futures
 import logging
 
-from celery import shared_task  # type: ignore[import-untyped]
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from config.celery import celery_app
 from config.settings import Settings
 from services.ambulance_request import AmbulanceRequestService
 
@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 settings = Settings.load()
 
 
-@shared_task(name='tasks.fax_processing.process_inbound_fax')  # type: ignore[misc]
+@celery_app.task(name='tasks.fax_processing.process_inbound_fax')  # type: ignore[misc]
 def process_inbound_fax(fax_id: int) -> int | None:
     """Auto-extract and draft an ambulance request from an inbound fax.
 
@@ -24,6 +24,19 @@ def process_inbound_fax(fax_id: int) -> int | None:
     thread. Delegates the actual extraction and draft creation to
     AmbulanceRequestService.create_draft_request_from_fax, which is
     idempotent per fax_id.
+
+    Bound directly to celery_app (not @shared_task) because this is
+    enqueued from inside paai_api's FastAPI process via .delay(),
+    which never otherwise imports config.celery - @shared_task binds
+    lazily to whatever Celery app is "current" in-process, and since
+    paai_api has none, every .delay() call was silently falling back
+    to Celery's built-in unconfigured default app (broker_url=None,
+    which resolves to amqp://guest@localhost:5672//) instead of the
+    Redis-configured celery_app, failing with exactly the same
+    kombu.exceptions.OperationalError: Connection refused this module
+    has been chasing - deterministically, on every real inbound fax,
+    not intermittently. Binding explicitly removes the ambiguity
+    regardless of what else has or hasn't been imported.
 
     Args:
         fax_id: ID of the IncomingFax record to process.
