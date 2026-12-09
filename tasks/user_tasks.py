@@ -4,9 +4,9 @@ import asyncio
 import concurrent.futures
 import logging
 
-from celery import shared_task  # type: ignore[import-untyped]
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from config.celery import celery_app
 from config.settings import Settings
 from services.user import UserService
 
@@ -15,11 +15,18 @@ logger = logging.getLogger(__name__)
 settings = Settings.load()
 
 
-@shared_task(name='tasks.user_tasks.deactivate_unapproved_providers')  # type: ignore[misc]
+@celery_app.task(name='tasks.user_tasks.deactivate_unapproved_providers')  # type: ignore[misc]
 def deactivate_unapproved_providers() -> int:
     """Deactivate provider accounts not re-approved within 30 days.
 
     Runs daily at midnight.
+
+    Bound directly to celery_app (not @shared_task) for consistency
+    with tasks.fax_processing.process_inbound_fax - see that task's
+    docstring. This one is currently only ever triggered by
+    celery_beat's own schedule, which does import config.celery via
+    its CLI entrypoint, so it was not actually broken in practice;
+    explicit binding just removes the same latent fragility.
 
     Returns:
         int: Number of deactivated users.
