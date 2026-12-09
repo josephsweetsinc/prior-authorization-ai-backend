@@ -110,4 +110,20 @@ jobs:
         except Exception as e:
             print('5) DELAY FAILED:', repr(e))
         " < /dev/null
+        echo "--- clean-process test: import ONLY what fax_service.py's lazy import touches, never config.celery ---"
+        docker compose exec -T paai_api uv run python -c "
+        import sys
+        assert 'config.celery' not in sys.modules, 'config.celery already imported - not a clean test'
+
+        from tasks.fax_processing import process_inbound_fax
+        print('1) process_inbound_fax.app:', process_inbound_fax.app)
+        print('2) resolved broker_url:', process_inbound_fax.app.conf.broker_url)
+        print('3) config.celery in sys.modules after task import?', 'config.celery' in sys.modules)
+
+        try:
+            result = process_inbound_fax.delay(999999999)
+            print('4) DELAY SUCCEEDED, task id:', result.id)
+        except Exception as e:
+            print('4) DELAY FAILED:', repr(e))
+        " < /dev/null
         EOF
