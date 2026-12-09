@@ -14,6 +14,33 @@ logger = logging.getLogger(__name__)
 
 settings = Settings.load()
 
+# Warm up AIExtractionService's own lazy `from dependencies.ai import
+# get_llm` (see services/ai/extractor.py) here, eagerly, in whatever
+# thread first imports this module - which for a Celery worker is
+# always its single-threaded MainProcess, before any task forks or
+# threads exist (config.celery's `imports` config loads this module
+# at worker boot). Safe to do here specifically: `services` (what
+# dependencies.auth would otherwise cycle back through) is already
+# fully loaded by the AmbulanceRequestService import above, so this
+# resolves immediately rather than lazily.
+#
+# Without this, the identical import - executed lazily, for the
+# first time, from the extra thread create_draft_request_from_fax
+# runs in via ThreadPoolExecutor below - deterministically raised
+# ModuleNotFoundError: No module named 'dependencies' inside the
+# already-forked worker child, despite the exact same import
+# succeeding from a fresh, unforked, single-threaded process on the
+# same container. A process that forked while multi-threaded
+# (Celery's own worker bookkeeping threads) leaves the import
+# system's internal state unsafe for a new thread's first cold
+# import afterward; importing it once up front, before any forking
+# or threading, sidesteps that entirely - every later access from
+# any thread is then just a sys.modules cache hit, no fresh path
+# resolution involved.
+from dependencies.ai import (  # noqa: E402
+    get_llm as _warm_up_dependencies_ai,  # noqa: F401
+)
+
 
 @celery_app.task(name='tasks.fax_processing.process_inbound_fax')  # type: ignore[misc]
 def process_inbound_fax(fax_id: int) -> int | None:
