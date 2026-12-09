@@ -21,6 +21,7 @@ from .auth import (
 )
 from .fax import (
     FaxNotFoundException,
+    FaxNotRetryableException,
     FaxProviderException,
     FaxWebhookUnauthorizedException,
 )
@@ -61,6 +62,7 @@ __all__ = [
     'BadPasswordSchemaException',
     'EmailAlreadyRegisteredException',
     'FaxNotFoundException',
+    'FaxNotRetryableException',
     'FaxProviderException',
     'FaxWebhookUnauthorizedException',
     'IncorrectFileSizeException',

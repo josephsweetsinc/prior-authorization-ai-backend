@@ -23,6 +23,8 @@ from exceptions import (
     AmbulanceRequestNotFoundException,
     AmbulanceRequestPDFGenerationException,
     AmbulanceRequestPermissionException,
+    FaxNotFoundException,
+    FaxNotRetryableException,
 )
 from exceptions.file import IncorrectFileSizeException, UnknownFiletypeException
 from models.ambulance_request import (
@@ -2194,6 +2196,163 @@ class TestCreateDraftRequestFromFax:
 
         assert draft is not None
         assert draft.status == RequestStatus.DRAFT
+
+
+class TestRetryDraftFromFax:
+    """Test suite for AmbulanceRequestService.retry_draft_from_fax()."""
+
+    @pytest.fixture(autouse=True)
+    def _reset_fax_intake_admin_email(self):
+        """Reset the fax intake admin email setting after each test."""
+        settings = Settings.load()
+        original = settings.ringcentral_settings.FAX_INTAKE_ADMIN_EMAIL
+        yield
+        settings.ringcentral_settings.FAX_INTAKE_ADMIN_EMAIL = original
+
+    @pytest.fixture
+    def mock_ai_service_success(self) -> MagicMock:
+        """Create a mock AIExtractionService reporting a successful
+        extraction.
+        """  # noqa: D205
+        mock = MagicMock(spec=AIExtractionService)
+        mock.extract_data_from_files = AsyncMock(
+            return_value=AIExtractionResponse(
+                extracted_data=ExtractedTransportationData(
+                    patient_first_name='Jane',
+                    patient_last_name='Roe',
+                    patient_date_of_birth=date(1990, 1, 1),
+                    patient_id='DA987654321HY',
+                    pickup_address='789 Main St',
+                    destination_address='321 Medical Dr',
+                ),
+                extraction_metadata={
+                    'status': 'success',
+                    'files_processed': '1',
+                },
+            )
+        )
+        return mock
+
+    @pytest.fixture
+    def mock_ai_service_failure(self) -> MagicMock:
+        """Create a mock AIExtractionService reporting a failed
+        extraction.
+        """  # noqa: D205
+        mock = MagicMock(spec=AIExtractionService)
+        mock.extract_data_from_files = AsyncMock(
+            return_value=AIExtractionResponse(
+                extracted_data=ExtractedTransportationData(),
+                extraction_metadata={'status': 'error'},
+            )
+        )
+        return mock
+
+    def _make_service(
+        self, db_session, mock_ai_service
+    ) -> AmbulanceRequestService:
+        return AmbulanceRequestService(
+            db_session=db_session,
+            s3_actions=MagicMock(spec=S3Actions),
+            ai_extraction_service=mock_ai_service,
+        )
+
+    @pytest.mark.asyncio
+    async def test_retry_creates_draft_and_marks_matched(
+        self,
+        db_session,
+        user_factory,
+        mock_ai_service_success,
+    ):
+        """Test a successful retry creates a draft and marks the fax
+        matched, same as the original automatic attempt would have.
+        """  # noqa: D205
+        admin = await user_factory(
+            email='admin-retry@example.com', role=UserRole.ADMIN
+        )
+        fax_dao = IncomingFaxDAO(db_session)
+        fax = await fax_dao.create(
+            provider_message_id='rc-retry-1',
+            s3_key='faxes/inbound/rc-retry-1.pdf',
+            status=FaxStatus.UNRESOLVED,
+        )
+        await db_session.commit()
+
+        service = self._make_service(db_session, mock_ai_service_success)
+        draft = await service.retry_draft_from_fax(fax.id)
+
+        assert draft is not None
+        assert draft.status == RequestStatus.DRAFT
+        assert draft.user_id == admin.id
+        assert draft.patient_first_name == 'Jane'
+
+        await db_session.refresh(fax)
+        assert fax.status.value == 'matched'
+        assert fax.request_id == draft.id
+
+    @pytest.mark.asyncio
+    async def test_retry_failed_extraction_leaves_fax_unresolved(
+        self,
+        db_session,
+        user_factory,
+        mock_ai_service_failure,
+    ):
+        """Test that a retry whose extraction still fails leaves no
+        draft and leaves the fax unresolved again.
+        """  # noqa: D205
+        await user_factory(
+            email='admin-retry-2@example.com', role=UserRole.ADMIN
+        )
+        fax_dao = IncomingFaxDAO(db_session)
+        fax = await fax_dao.create(
+            provider_message_id='rc-retry-2',
+            s3_key='faxes/inbound/rc-retry-2.pdf',
+            status=FaxStatus.UNRESOLVED,
+        )
+        await db_session.commit()
+
+        service = self._make_service(db_session, mock_ai_service_failure)
+        draft = await service.retry_draft_from_fax(fax.id)
+
+        assert draft is None
+        await db_session.refresh(fax)
+        assert fax.status.value == 'unresolved'
+
+    @pytest.mark.asyncio
+    async def test_retry_not_found_raises(
+        self,
+        db_session,
+        mock_ai_service_success,
+    ):
+        """Test that retrying a nonexistent fax raises not-found."""
+        service = self._make_service(db_session, mock_ai_service_success)
+
+        with pytest.raises(FaxNotFoundException):
+            await service.retry_draft_from_fax(999999)
+
+    @pytest.mark.asyncio
+    async def test_retry_not_unresolved_raises(
+        self,
+        db_session,
+        mock_ai_service_success,
+    ):
+        """Test that retrying a fax not currently unresolved (e.g.
+        already matched) is rejected rather than reprocessed.
+        """  # noqa: D205
+        fax_dao = IncomingFaxDAO(db_session)
+        fax = await fax_dao.create(
+            provider_message_id='rc-retry-matched',
+            s3_key='faxes/inbound/rc-retry-matched.pdf',
+            status=FaxStatus.MATCHED,
+        )
+        await db_session.commit()
+
+        service = self._make_service(db_session, mock_ai_service_success)
+
+        with pytest.raises(FaxNotRetryableException):
+            await service.retry_draft_from_fax(fax.id)
+
+        await db_session.refresh(fax)
+        assert fax.status.value == 'matched'
 
 
 class TestGenerateCms1500Pdf:
