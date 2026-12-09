@@ -110,4 +110,26 @@ jobs:
         except Exception as e:
             print('5) DELAY FAILED:', repr(e))
         " < /dev/null
+        echo "--- compare sys.path/cwd/import between paai_api and celery_worker ---"
+        for svc in paai_api celery_worker; do
+          echo "=== \$svc ==="
+          docker compose exec -T \$svc uv run python -c "
+        import os, sys
+        print('cwd:', os.getcwd())
+        print('argv0:', sys.argv[0] if sys.argv else None)
+        print('sys.path:')
+        for p in sys.path:
+            print(' ', repr(p))
+        try:
+            import dependencies
+            print('import dependencies OK:', dependencies.__file__)
+        except Exception as e:
+            print('import dependencies FAILED:', repr(e))
+        try:
+            from dependencies.ai import get_llm
+            print('from dependencies.ai import get_llm OK')
+        except Exception as e:
+            print('from dependencies.ai import get_llm FAILED:', repr(e))
+        " < /dev/null
+        done
         EOF
