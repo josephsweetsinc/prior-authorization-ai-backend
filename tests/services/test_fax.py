@@ -3,6 +3,7 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from kombu.exceptions import OperationalError as BrokerOperationalError
 
 from dao import IncomingFaxDAO
 from exceptions import FaxNotFoundException
@@ -241,6 +242,50 @@ class TestFaxService:
         assert second.id == first.id
         mock_ringcentral_client.get_message.assert_not_called()
         mock_process_inbound_fax_task.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_process_inbound_message_retries_broker_blip(
+        self, service, mock_process_inbound_fax_task
+    ):
+        """Test that a transient broker connection error enqueueing the
+        auto-processing task is retried, not left to fail the whole
+        request - the fax itself is already safely stored by this
+        point regardless of whether enqueueing ever succeeds.
+        """  # noqa: D205
+        mock_process_inbound_fax_task.side_effect = [
+            BrokerOperationalError('connection refused'),
+            BrokerOperationalError('connection refused'),
+            None,
+        ]
+
+        with patch(
+            'services.fax.fax_service.asyncio.sleep', new=AsyncMock()
+        ) as mock_sleep:
+            fax = await service.process_inbound_message('rc-msg-retry')
+
+        assert fax is not None
+        assert mock_process_inbound_fax_task.call_count == 3
+        assert mock_sleep.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_process_inbound_message_raises_after_max_retries(
+        self, service, mock_process_inbound_fax_task
+    ):
+        """Test that exhausting every retry still surfaces the failure -
+        the fax stays stored (RECEIVED) for manual recovery, matching
+        today's behavior, just with automatic retries first.
+        """  # noqa: D205
+        mock_process_inbound_fax_task.side_effect = BrokerOperationalError(
+            'connection refused'
+        )
+
+        with (
+            patch('services.fax.fax_service.asyncio.sleep', new=AsyncMock()),
+            pytest.raises(BrokerOperationalError),
+        ):
+            await service.process_inbound_message('rc-msg-always-fails')
+
+        assert mock_process_inbound_fax_task.call_count == 3
 
     @pytest.mark.asyncio
     async def test_create_fax_idempotently_recovers_from_race(

@@ -1,10 +1,14 @@
 """Service for fax intake and management."""
 
+import asyncio
 import io
 import logging
 from functools import lru_cache
 from typing import Any
 
+from kombu.exceptions import (  # type: ignore[import-untyped]
+    OperationalError as BrokerOperationalError,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +26,16 @@ from services.fax.ringcentral_client import RingCentralClient
 logger = logging.getLogger(__name__)
 
 FAX_STORAGE_PREFIX = 'faxes/inbound'
+
+# The broker connection has intermittently refused a single publish
+# attempt (kombu.exceptions.OperationalError: Connection refused)
+# with no reproducible root cause despite extensive investigation -
+# every manual retry, seconds to minutes later, has always
+# succeeded. A short, bounded retry absorbs that transient case
+# automatically instead of leaving the fax stuck needing manual
+# recovery.
+ENQUEUE_MAX_ATTEMPTS = 3
+ENQUEUE_RETRY_DELAY_SECONDS = 2.0
 
 
 @lru_cache(maxsize=1)
@@ -416,8 +430,49 @@ class FaxService(BaseService):
             process_inbound_fax,
         )
 
-        process_inbound_fax.delay(fax.id)
+        await self._enqueue_with_retry(process_inbound_fax, fax.id)
         return fax
+
+    @staticmethod
+    async def _enqueue_with_retry(task: Any, fax_id: int) -> None:
+        """Enqueue a Celery task, retrying on a transient broker blip.
+
+        Args:
+            task: Celery task to call .delay() on.
+            fax_id: ID of the fax being enqueued, for logging.
+
+        Raises:
+            BrokerOperationalError: If every attempt fails - the fax
+                itself is already stored (RECEIVED) regardless, so
+                the caller's own handling of this (logging, moving on
+                to the next message) is unchanged; this only adds a
+                few automatic retries first.
+
+        """
+        for attempt in range(1, ENQUEUE_MAX_ATTEMPTS + 1):
+            try:
+                task.delay(fax_id)
+            except BrokerOperationalError:
+                if attempt == ENQUEUE_MAX_ATTEMPTS:
+                    logger.exception(
+                        'Failed to enqueue auto-processing for fax %s '
+                        'after %d attempts; it is stored but will need '
+                        'manual review/retry',
+                        fax_id,
+                        ENQUEUE_MAX_ATTEMPTS,
+                    )
+                    raise
+                logger.warning(
+                    'Broker connection refused enqueuing fax %s '
+                    '(attempt %d/%d); retrying in %.0fs',
+                    fax_id,
+                    attempt,
+                    ENQUEUE_MAX_ATTEMPTS,
+                    ENQUEUE_RETRY_DELAY_SECONDS,
+                )
+                await asyncio.sleep(ENQUEUE_RETRY_DELAY_SECONDS)
+            else:
+                return
 
     async def get_fax(self, fax_id: int) -> IncomingFaxResponseSchema:
         """Get a fax by ID, with a presigned download URL.
