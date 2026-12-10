@@ -363,6 +363,76 @@ class TestAmbulanceRequestService:
         assert history[0].status == RequestStatus.SUBMITTED
 
     @pytest.mark.asyncio
+    async def test_create_request_resubmitting_already_linked_file_ids(
+        self,
+        service: AmbulanceRequestService,
+        user_factory,
+        db_session,
+        mock_ai_service,
+    ):
+        """Test submitting with the same file_ids the extraction step
+        already linked to this draft does not raise.
+
+        create_request_with_extraction links uploaded files to the
+        draft immediately, at extraction time - and the real frontend
+        always re-sends those same file_ids in the final submit
+        payload (see services/new-request/utils/request-body.ts on
+        the frontend). create_request must treat "already linked to
+        this exact request" as fine, not reject it as if the file
+        belonged to someone else's request.
+        """  # noqa: D205
+        user = await user_factory()
+        await db_session.commit()
+
+        file1 = UploadFile(filename='file1.pdf', file=BytesIO(b'content1'))
+        upload_result = await service.upload_files(
+            files=[file1], user_id=user.id
+        )
+        file_ids = [f.id for f in upload_result]
+        await db_session.commit()
+
+        from schemas.ambulance_request import CreateAmbulanceRequestParseSchema
+
+        parse_data = CreateAmbulanceRequestParseSchema(file_ids=file_ids)
+        draft_result = await service.create_request_with_extraction(
+            request_data=parse_data, user_id=user.id
+        )
+        await db_session.commit()
+
+        # Same file_ids as above, exactly like the real frontend's
+        # submit payload - already linked to this draft by the
+        # extraction step above, not a fresh, unlinked file.
+        request_data = CreateAmbulanceRequestSchema(
+            request_id=draft_result.request_id,
+            file_ids=file_ids,
+            transportation_type=TransportationType.AMBULANCE,
+            patient_first_name='John',
+            patient_last_name='Doe',
+            patient_date_of_birth=date(1980, 1, 1),
+            patient_id='DA123456789HY',
+            date_of_transport=date(2025, 12, 6),
+            time_of_transport=time(13, 40),
+            pickup_address='123 Main St, Springfield, IL 62701',
+            destination_address='Memorial Dialysis Center, 456 Medical Dr',
+            primary_diagnosis='Chronic heart failure',
+            medical_justification='Patient requires transport',
+            form_number='CMS-13614',
+            ordering_physician='Dr. Smith',
+            ordering_physician_npi='1234567890',
+        )
+
+        result = await service.create_request(
+            user=user, request_data=request_data
+        )
+
+        assert result.id is not None
+        assert result.status == RequestStatus.SUBMITTED
+        file_dao = RequestFileDAO(db_session)
+        files = await file_dao.get_by_request_id(result.id)
+        assert len(files) == 1
+        assert files[0].request_id == result.id
+
+    @pytest.mark.asyncio
     async def test_create_request_invalid_draft(
         self,
         service: AmbulanceRequestService,
