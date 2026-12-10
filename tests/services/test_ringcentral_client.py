@@ -223,3 +223,58 @@ class TestListInboundFaxMessages:
         assert result == []
 
         await client.aclose()
+
+
+class TestDownloadAttachment:
+    """Test suite for RingCentralClient.download_attachment()."""
+
+    @pytest.mark.asyncio
+    async def test_strips_parameters_from_content_type(self):
+        """Test that a parameterized Content-Type header is normalized.
+
+        A response like 'image/tiff; charset=binary' must come back
+        as the bare 'image/tiff' - every downstream consumer
+        (DocumentProcessor.is_supported_content_type,
+        process_document) compares this value with an exact match.
+        """  # noqa: D205
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == '/restapi/oauth/token':
+                return _token_response(request)
+            return httpx.Response(
+                200,
+                content=b'fake-tiff-bytes',
+                headers={'content-type': 'image/tiff; charset=binary'},
+            )
+
+        client = _make_client(handler)
+
+        content, content_type = await client.download_attachment(
+            message_id='msg-1', attachment_id='att-1'
+        )
+
+        assert content == b'fake-tiff-bytes'
+        assert content_type == 'image/tiff'
+
+        await client.aclose()
+
+    @pytest.mark.asyncio
+    async def test_lowercases_content_type(self):
+        """Test that an unusually-cased Content-Type header is normalized."""
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == '/restapi/oauth/token':
+                return _token_response(request)
+            return httpx.Response(
+                200,
+                content=b'fake-pdf-bytes',
+                headers={'content-type': 'Application/PDF'},
+            )
+
+        client = _make_client(handler)
+
+        _, content_type = await client.download_attachment(
+            message_id='msg-1', attachment_id='att-1'
+        )
+
+        assert content_type == 'application/pdf'
+
+        await client.aclose()

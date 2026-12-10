@@ -251,9 +251,17 @@ class RingCentralClient:
             '/restapi/v1.0/account/~/extension/~/message-store/'
             f'{message_id}/content/{attachment_id}',
         )
-        content_type = response.headers.get(
+        raw_content_type = response.headers.get(
             'content-type', 'application/octet-stream'
         )
+        # Content-Type headers can legitimately carry parameters (e.g.
+        # 'image/tiff; charset=binary'), which this value is later
+        # compared against exactly (is_supported_content_type(),
+        # DocumentProcessor.process_document()) - strip them here, at
+        # the one place this raw header first enters the system, so
+        # every downstream comparison gets a clean MIME type regardless
+        # of what RingCentral's response actually included.
+        content_type = raw_content_type.split(';', 1)[0].strip().lower()
         return response.content, content_type
 
     async def send_fax(
