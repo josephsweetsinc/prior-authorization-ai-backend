@@ -179,3 +179,52 @@ class TestIncomingFaxDAO:
             fax_id=999999, new_status=FaxStatus.PROCESSING
         )
         assert result is None
+
+    @pytest.mark.asyncio
+    async def test_reclaim_for_retry_succeeds_when_unresolved(
+        self, fax_dao, db_session
+    ):
+        """Test that an UNRESOLVED fax can be reclaimed back to RECEIVED."""
+        fax = await fax_dao.create(
+            provider_message_id='rc-reclaim-1', status=FaxStatus.UNRESOLVED
+        )
+        await db_session.commit()
+
+        reclaimed = await fax_dao.reclaim_for_retry(fax_id=fax.id)
+        await db_session.commit()
+
+        assert reclaimed is not None
+        assert reclaimed.status == FaxStatus.RECEIVED
+
+    @pytest.mark.asyncio
+    async def test_reclaim_for_retry_fails_when_not_unresolved(
+        self, fax_dao, db_session
+    ):
+        """Test that reclaiming a fax not at UNRESOLVED is a no-op.
+
+        Simulates two concurrent retry clicks for the same fax_id: once
+        the first caller's reclaim has moved the fax off UNRESOLVED, a
+        second caller trying to reclaim it must get None back, not a
+        second successful transition.
+        """
+        fax = await fax_dao.create(
+            provider_message_id='rc-reclaim-2', status=FaxStatus.UNRESOLVED
+        )
+        await db_session.commit()
+
+        first = await fax_dao.reclaim_for_retry(fax_id=fax.id)
+        await db_session.commit()
+        assert first is not None
+
+        second = await fax_dao.reclaim_for_retry(fax_id=fax.id)
+        await db_session.commit()
+
+        assert second is None
+        unchanged = await fax_dao.get_by_id(fax.id)
+        assert unchanged.status == FaxStatus.RECEIVED
+
+    @pytest.mark.asyncio
+    async def test_reclaim_for_retry_not_found(self, fax_dao):
+        """Test that reclaiming a nonexistent fax returns None."""
+        result = await fax_dao.reclaim_for_retry(fax_id=999999)
+        assert result is None
