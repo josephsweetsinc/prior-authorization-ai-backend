@@ -12,7 +12,7 @@ import logging
 from enum import StrEnum
 
 import fitz  # PyMuPDF
-from PIL import Image
+from PIL import Image, ImageSequence
 
 from config.settings import Settings
 
@@ -39,6 +39,7 @@ IMAGE_CONTENT_TYPES = {
     SupportedContentType.JPG,
     SupportedContentType.GIF,
     SupportedContentType.WEBP,
+    SupportedContentType.TIFF,
 }
 
 
@@ -135,30 +136,53 @@ class DocumentProcessor:
             pdf_bytes,
         )
 
-    def _process_image_sync(self, image_bytes: bytes) -> Image.Image:
-        """Process image bytes to PIL Image synchronously.
+    def _process_image_sync(self, image_bytes: bytes) -> list[Image.Image]:
+        """Process image bytes to one or more PIL Images synchronously.
+
+        Iterates every frame via ImageSequence.Iterator rather than
+        just opening the image once - for a single-frame format (PNG,
+        JPEG, ...) that yields the one image as before, but a
+        multi-page TIFF (the common shape for a multi-page fax, which
+        stores one frame per page in a single file) yields one image
+        per page instead of silently processing only the first one.
 
         Args:
             image_bytes: Raw image file bytes.
 
         Returns:
-            PIL Image object.
+            list[Image.Image]: One PIL Image per frame/page.
 
         """
         img = Image.open(io.BytesIO(image_bytes))
-        # Convert to RGB if necessary (handles RGBA, palette, etc.)
-        if img.mode not in ('RGB', 'L'):
-            img = img.convert('RGB')  # type: ignore
-        return img
+        frames: list[Image.Image] = []
+        for index, frame in enumerate(ImageSequence.Iterator(img)):
+            if index >= self._max_pages:
+                logger.warning(
+                    'Image has more than %d frames, processing only '
+                    'the first %d',
+                    self._max_pages,
+                    self._max_pages,
+                )
+                break
+            # Convert to RGB if necessary (handles RGBA, palette, etc.)
+            if frame.mode not in ('RGB', 'L'):
+                frame = frame.convert('RGB')  # noqa: PLW2901
+            # ImageSequence.Iterator reuses the same underlying image
+            # object across frames (seeking in place), so every
+            # appended frame must be its own copy - otherwise the list
+            # ends up with several references to whichever frame was
+            # seeked to last.
+            frames.append(frame.copy())
+        return frames
 
-    async def process_image(self, image_bytes: bytes) -> Image.Image:
-        """Process image bytes to PIL Image asynchronously.
+    async def process_image(self, image_bytes: bytes) -> list[Image.Image]:
+        """Process image bytes to one or more PIL Images asynchronously.
 
         Args:
             image_bytes: Raw image file bytes.
 
         Returns:
-            PIL Image object.
+            list[Image.Image]: One PIL Image per frame/page.
 
         """
         return await asyncio.to_thread(
@@ -227,13 +251,14 @@ class DocumentProcessor:
                 )
                 result.append((b64_data, 'image/jpeg'))
         elif content_type in IMAGE_CONTENT_TYPES:
-            # Image: process and normalize
-            image = await self.process_image(file_bytes)
-            # Use JPEG for smaller size and faster processing
-            b64_data = self.image_to_base64(
-                image, image_format='JPEG', quality=75
-            )
-            result.append((b64_data, 'image/jpeg'))
+            # Image: process and normalize (one or more frames/pages)
+            images = await self.process_image(file_bytes)
+            for image in images:
+                # Use JPEG for smaller size and faster processing
+                b64_data = self.image_to_base64(
+                    image, image_format='JPEG', quality=75
+                )
+                result.append((b64_data, 'image/jpeg'))
         else:
             error_msg = f'Unsupported content type: {content_type}'
             raise ValueError(error_msg)
