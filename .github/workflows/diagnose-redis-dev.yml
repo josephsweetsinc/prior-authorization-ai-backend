@@ -1,13 +1,15 @@
 name: Diagnose Redis connectivity on Dev
 
 # Throwaway, never-merged diagnostic branch. Currently repurposed to
-# check whether a RingCentral webhook subscription actually exists
-# for Prod, and whether a just-sent test fax reached RingCentral's
-# message store at all - both read-only, bypassing the webhook
-# entirely via list_inbound_fax_messages()/the raw subscription list
-# endpoint.
+# register a RingCentral webhook subscription for Prod's own URL -
+# only Dev's subscription existed before this, so Prod never received
+# any inbound-fax notifications at all. See
+# scripts/create_fax_subscription.py's own docstring for why this has
+# to be a manual/one-off API call (RingCentral has no console UI for
+# it).
 #
-# Makes no changes to anything - safe to run any time.
+# Makes no changes other than registering that one subscription -
+# safe to run any time.
 
 on:
   workflow_dispatch:
@@ -45,11 +47,11 @@ jobs:
 
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Check RingCentral subscriptions and recent inbound faxes
+    - name: Register Prod's RingCentral webhook subscription
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- Active RingCentral subscriptions (looking for one pointed at this Prod box) ---"
+        echo "--- Subscriptions before ---"
         docker compose exec -T paai_api uv run python -c "
         import asyncio
         from services.fax.ringcentral_client import RingCentralClient
@@ -58,18 +60,16 @@ jobs:
             client = RingCentralClient()
             try:
                 resp = await client._authenticated_get('/restapi/v1.0/subscription')
-                data = resp.json()
-                for record in data.get('records', []):
-                    url = record.get('deliveryMode', {}).get('address', '<none>')
-                    print('id:', record.get('id'), '| status:', record.get('status'), '| expires:', record.get('expirationTime'), '| url:', url)
-                if not data.get('records'):
-                    print('NO SUBSCRIPTIONS FOUND AT ALL')
+                for r in resp.json().get('records', []):
+                    print('id:', r.get('id'), '| status:', r.get('status'), '| url:', r.get('deliveryMode', {}).get('address'))
             finally:
                 await client.aclose()
 
         asyncio.run(main())
         " < /dev/null
-        echo "--- Most recent inbound fax messages in RingCentral's own message store (bypasses webhook entirely) ---"
+        echo "--- Creating Prod subscription ---"
+        docker compose exec -T paai_api uv run python scripts/create_fax_subscription.py https://api.infopaai.com < /dev/null
+        echo "--- Subscriptions after ---"
         docker compose exec -T paai_api uv run python -c "
         import asyncio
         from services.fax.ringcentral_client import RingCentralClient
@@ -77,29 +77,11 @@ jobs:
         async def main():
             client = RingCentralClient()
             try:
-                messages = await client.list_inbound_fax_messages(limit=5)
-                for m in messages:
-                    print('id:', m.get('id'), '| creationTime:', m.get('creationTime'), '| from:', m.get('from', {}).get('phoneNumber'), '| subject:', m.get('subject'))
-                if not messages:
-                    print('NO INBOUND FAX MESSAGES FOUND')
+                resp = await client._authenticated_get('/restapi/v1.0/subscription')
+                for r in resp.json().get('records', []):
+                    print('id:', r.get('id'), '| status:', r.get('status'), '| url:', r.get('deliveryMode', {}).get('address'))
             finally:
                 await client.aclose()
-
-        asyncio.run(main())
-        " < /dev/null
-        echo "--- Does our DB have an incoming_faxes row matching the newest message above? ---"
-        docker compose exec -T paai_api uv run python -c "
-        import asyncio
-        from config.database import async_session_maker
-        from sqlalchemy import select, desc
-        from models.incoming_fax import IncomingFax
-
-        async def main():
-            async with async_session_maker() as session:
-                stmt = select(IncomingFax).order_by(desc(IncomingFax.id)).limit(5)
-                result = await session.execute(stmt)
-                for row in result.scalars():
-                    print('id:', row.id, '| status:', row.status, '| provider_message_id:', row.provider_message_id, '| created_at:', row.created_at)
 
         asyncio.run(main())
         " < /dev/null
