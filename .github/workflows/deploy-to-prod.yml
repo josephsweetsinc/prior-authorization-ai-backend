@@ -1,0 +1,109 @@
+name: Deploy changes to Prod
+
+# Manual-only: Prod deploys are deliberately never triggered by a push
+# to main (see deploy-changes-to-dev.yml's comment on why) - this
+# workflow gives Prod a repeatable, audited deploy path, replacing the
+# undocumented "by hand" process the README describes, without making
+# Prod deploys automatic. Requires typing an exact confirmation phrase
+# to run, since a mistaken dispatch here hits the live site.
+#
+# Deploys whatever is currently on main (the same commit Dev already
+# received via deploy-changes-to-dev.yml), so there's no way to ship
+# something to Prod that hasn't already gone through Dev first.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type 'DEPLOY TO PROD' exactly to deploy main to the live Prod server"
+        required: true
+
+env:
+  ENVIRONMENT: prod
+
+jobs:
+  check-confirmation:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require explicit confirmation phrase
+        if: ${{ inputs.confirm != 'DEPLOY TO PROD' }}
+        run: |
+          echo "::error::Deploy aborted - the 'confirm' input must be exactly 'DEPLOY TO PROD'."
+          exit 1
+
+  code_quality:
+    name: Code Quality Checks
+    runs-on: ubuntu-latest
+    needs: check-confirmation
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Install UV
+        uses: astral-sh/setup-uv@v4
+        with:
+          version: "latest"
+
+      - name: Set up Python
+        run: uv python install 3.13
+
+      - name: Install dependencies
+        run: uv sync --group dev
+
+  deploy-to-server:
+    runs-on: ubuntu-latest
+    needs: code_quality
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        ref: main
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ secrets.AWS_REGION }}
+
+    - name: Get ssh key
+      run: |
+        echo "${{ secrets.SSH_KEY }}" > ../id_ed25519
+        chmod 600 ../id_ed25519
+
+    - name: Get repo name
+      run: |
+        echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
+
+    - name: Get ec2 instance IP
+      run: |
+        PUBLIC_IP=$(aws ec2 describe-instances \
+          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
+          --query "Reservations[0].Instances[0].PublicIpAddress" \
+          --output text)
+
+        echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
+
+    - name: Deploy to the server
+      run: |
+        ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
+        cd ~/${{ env.REPO_NAME }}
+        git fetch origin
+        git reset --hard origin/main
+        git checkout main
+        git pull
+        echo "${{ secrets.ENV }}" > .env
+        docker compose down
+        # See deploy-changes-to-dev.yml - same force-remove step, for
+        # the same reason: a container left behind by an earlier
+        # interrupted deploy can block "up" below with "Conflict:
+        # container name already in use" otherwise.
+        docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
+        docker system prune -af && docker builder prune --all --force
+        docker compose up -d --build
+        docker compose exec -T paai_api uv run alembic -c models/alembic.ini upgrade head
+        EOF

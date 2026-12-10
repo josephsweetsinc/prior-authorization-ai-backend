@@ -372,7 +372,7 @@ This project includes automated deployment to AWS EC2 using Terraform and GitHub
 
 3. **Deploy Code Changes**
 
-   For subsequent code deployments, trigger the "Deploy Changes to Dev" action or push to the deployment branch.
+   For subsequent code deployments, trigger the "Deploy Changes to Dev" action or push to the deployment branch. Dev deploys automatically on every push to `main`; Prod does not - once a change has been verified on Dev, trigger the "Deploy changes to Prod" action manually (requires typing `DEPLOY TO PROD` as confirmation) to ship that same `main` to the Prod server.
 
 #### Manual Deployment
 
