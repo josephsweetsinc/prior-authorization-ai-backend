@@ -848,30 +848,47 @@ class AmbulanceRequestService(BaseService):
         await self._session.flush()
 
         # Link any additional files provided in request_data. Scoped to
-        # files uploaded_by_user_id == user_id and not already linked -
-        # otherwise any authenticated user could reassign an arbitrary
-        # file_id, including one already attached to another user's
-        # request, onto their own.
+        # files uploaded_by_user_id == user_id and either unlinked or
+        # already linked to this same request - otherwise any
+        # authenticated user could reassign an arbitrary file_id,
+        # including one already attached to another user's request,
+        # onto their own.
+        #
+        # A file already linked to this same request is expected, not
+        # an error: create_request_with_extraction links the uploaded
+        # files to the draft immediately, at extraction time, well
+        # before this final submit - and the frontend's submit payload
+        # always re-sends those same file_ids. Treating "already
+        # linked to someone else's request" as the only invalid case
+        # (rather than "linked to anything at all") was missing here,
+        # which made every extraction-based submission fail with
+        # AmbulanceRequestInvalidFileIdsException, deterministically,
+        # every time.
         if request_data.file_ids:
             owned_files = await self._file_dao.get_by_ids(
                 request_data.file_ids,
                 uploaded_by_user_id=user_id,
             )
-            unlinked_owned_file_ids = {
-                file_record.id
-                for file_record in owned_files
-                if file_record.request_id is None
+            owned_files_by_id = {
+                file_record.id: file_record for file_record in owned_files
             }
             invalid_file_ids = [
                 file_id
                 for file_id in request_data.file_ids
-                if file_id not in unlinked_owned_file_ids
+                if file_id not in owned_files_by_id
+                or owned_files_by_id[file_id].request_id
+                not in (None, request.id)
             ]
             if invalid_file_ids:
                 raise AmbulanceRequestInvalidFileIdsException(
                     invalid_file_ids=invalid_file_ids
                 )
-            for file_id in request_data.file_ids:
+            unlinked_file_ids = {
+                file_id
+                for file_id, file_record in owned_files_by_id.items()
+                if file_record.request_id is None
+            }
+            for file_id in unlinked_file_ids:
                 await self._file_dao.update_request_id(
                     file_id=file_id,
                     request_id=request.id,
