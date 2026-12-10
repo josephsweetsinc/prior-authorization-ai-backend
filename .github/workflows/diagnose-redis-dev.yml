@@ -1,12 +1,11 @@
 name: Diagnose Redis connectivity on Dev
 
-# Manual, read-only diagnostic tool: checks whether paai_api can
-# actually reach the redis container right now - container status,
-# the REDIS_URL paai_api sees at runtime, and a live TCP connection
-# attempt from inside paai_api to redis:6379. Added to debug a
-# recurring "Connection refused" error from paai_api's Celery
-# producer side, despite compose.yml correctly setting REDIS_URL and
-# both containers starting up cleanly.
+# Throwaway, never-merged diagnostic branch. Currently repurposed to
+# check whether a RingCentral webhook subscription actually exists
+# for Prod, and whether a just-sent test fax reached RingCentral's
+# message store at all - both read-only, bypassing the webhook
+# entirely via list_inbound_fax_messages()/the raw subscription list
+# endpoint.
 #
 # Makes no changes to anything - safe to run any time.
 
@@ -14,7 +13,7 @@ on:
   workflow_dispatch:
 
 env:
-  ENVIRONMENT: dev
+  ENVIRONMENT: prod
 
 jobs:
   diagnose-redis:
@@ -46,131 +45,62 @@ jobs:
 
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Check Redis connectivity from paai_api
+    - name: Check RingCentral subscriptions and recent inbound faxes
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- raw kombu Connection test, bypassing Celery entirely ---"
-        docker compose exec -T paai_api uv run python -c "
-        import kombu
-        print('kombu version:', kombu.__version__)
-        conn = kombu.Connection('redis://redis:6379/0')
-        print('transport_cls:', conn.transport_cls)
-        print('hostname seen by kombu:', conn.hostname)
-        print('port seen by kombu:', conn.port)
-        try:
-            conn.connect()
-            print('RAW KOMBU CONNECT SUCCEEDED')
-        except Exception as e:
-            print('RAW KOMBU CONNECT FAILED:', repr(e))
-        " < /dev/null
-        echo "--- does celery_app.conf have broker_transport set to something odd? ---"
-        docker compose exec -T paai_api uv run python -c "
-        from config.celery import celery_app
-        print('broker_url:', celery_app.conf.broker_url)
-        print('broker_read_url:', celery_app.conf.broker_read_url)
-        print('broker_write_url:', celery_app.conf.broker_write_url)
-        print('result_backend:', celery_app.conf.result_backend)
-        print('task_always_eager:', celery_app.conf.task_always_eager)
-        conn = celery_app.connection_for_write()
-        print('celery connection_for_write hostname:', conn.hostname)
-        print('celery connection_for_write transport_cls:', conn.transport_cls)
-        " < /dev/null
-        echo "--- single-process trace: pool, producer, channel, then .delay() ---"
-        docker compose exec -T paai_api uv run python -c "
-        from config.celery import celery_app
-        print('1) app.conf.broker_url:', celery_app.conf.broker_url)
-
-        conn1 = celery_app.connection_for_write()
-        print('2) connection_for_write() hostname/port:', conn1.hostname, conn1.port)
-        conn1.connect()
-        print('2b) connection_for_write().connect() SUCCEEDED')
-
-        pool = celery_app.pool
-        print('3) app.pool:', pool, 'limit:', pool.limit)
-        pool_conn = pool.acquire(block=True)
-        print('3b) pool connection hostname/port:', pool_conn.hostname, pool_conn.port)
-        pool_conn.connect()
-        print('3c) pool connection .connect() SUCCEEDED')
-
-        producer_pool = celery_app.amqp.producer_pool
-        print('4) producer_pool:', producer_pool, 'limit:', producer_pool.limit)
-        producer = producer_pool.acquire(block=True)
-        print('4b) producer.connection hostname/port:', producer.connection.hostname, producer.connection.port)
-        try:
-            ch = producer.channel
-            print('4c) producer.channel SUCCEEDED:', ch)
-        except Exception as e:
-            print('4c) producer.channel FAILED:', repr(e))
-
-        from tasks.fax_processing import process_inbound_fax
-        try:
-            result = process_inbound_fax.delay(999999999)
-            print('5) DELAY SUCCEEDED, task id:', result.id)
-        except Exception as e:
-            print('5) DELAY FAILED:', repr(e))
-        " < /dev/null
-        echo "--- compare sys.path/cwd/import between paai_api and celery_worker ---"
-        for svc in paai_api celery_worker; do
-          echo "=== $svc ==="
-          docker compose exec -T $svc uv run python -c "
-        import os, sys
-        print('cwd:', os.getcwd())
-        print('argv0:', sys.argv[0] if sys.argv else None)
-        print('sys.path:')
-        for p in sys.path:
-            print(' ', repr(p))
-        try:
-            import dependencies
-            print('import dependencies OK:', dependencies.__file__)
-        except Exception as e:
-            print('import dependencies FAILED:', repr(e))
-        try:
-            from dependencies.ai import get_llm
-            print('from dependencies.ai import get_llm OK')
-        except Exception as e:
-            print('from dependencies.ai import get_llm FAILED:', repr(e))
-        " < /dev/null
-        done
-        echo "--- check whether Dev and Prod share the same database ---"
+        echo "--- Active RingCentral subscriptions (looking for one pointed at this Prod box) ---"
         docker compose exec -T paai_api uv run python -c "
         import asyncio
+        from services.fax.ringcentral_client import RingCentralClient
 
-        from config.settings import Settings
-        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+        async def main():
+            client = RingCentralClient()
+            try:
+                resp = await client._authenticated_get('/restapi/v1.0/subscription')
+                data = resp.json()
+                for record in data.get('records', []):
+                    url = record.get('deliveryMode', {}).get('address', '<none>')
+                    print('id:', record.get('id'), '| status:', record.get('status'), '| expires:', record.get('expirationTime'), '| url:', url)
+                if not data.get('records'):
+                    print('NO SUBSCRIPTIONS FOUND AT ALL')
+            finally:
+                await client.aclose()
 
-        from dao import AmbulanceRequestDAO
+        asyncio.run(main())
+        " < /dev/null
+        echo "--- Most recent inbound fax messages in RingCentral's own message store (bypasses webhook entirely) ---"
+        docker compose exec -T paai_api uv run python -c "
+        import asyncio
+        from services.fax.ringcentral_client import RingCentralClient
 
-        settings = Settings.load()
+        async def main():
+            client = RingCentralClient()
+            try:
+                messages = await client.list_inbound_fax_messages(limit=5)
+                for m in messages:
+                    print('id:', m.get('id'), '| creationTime:', m.get('creationTime'), '| from:', m.get('from', {}).get('phoneNumber'), '| subject:', m.get('subject'))
+                if not messages:
+                    print('NO INBOUND FAX MESSAGES FOUND')
+            finally:
+                await client.aclose()
 
-        async def _check():
-            db_url = settings.database_settings.url()
-            # Only print host/db name, never credentials.
-            safe = db_url.split('@')[-1] if '@' in db_url else db_url
-            print('DB host/name seen by this (Dev) container:', safe)
+        asyncio.run(main())
+        " < /dev/null
+        echo "--- Does our DB have an incoming_faxes row matching the newest message above? ---"
+        docker compose exec -T paai_api uv run python -c "
+        import asyncio
+        from config.database import async_session_maker
+        from sqlalchemy import select, desc
+        from models.incoming_fax import IncomingFax
 
-            engine = create_async_engine(db_url)
-            session_maker = async_sessionmaker(bind=engine, expire_on_commit=False)
-            async with session_maker() as session:
-                request_dao = AmbulanceRequestDAO(session)
+        async def main():
+            async with async_session_maker() as session:
+                stmt = select(IncomingFax).order_by(desc(IncomingFax.id)).limit(5)
+                result = await session.execute(stmt)
+                for row in result.scalars():
+                    print('id:', row.id, '| status:', row.status, '| provider_message_id:', row.provider_message_id, '| created_at:', row.created_at)
 
-                # Request 42 ('Alicia Arroyo') was created today via
-                # paai_api on PROD, never touched from Dev. Request 40
-                # ('Jane TestPatient') was created via Dev's own fax
-                # recovery earlier today. If this Dev container's own
-                # DB connection can see request 42, Dev and Prod are
-                # sharing the same database.
-                for rid in (40, 42):
-                    req = await request_dao.get_by_id(request_id=rid)
-                    if req is None:
-                        print(f'request {rid}: NOT FOUND from Dev')
-                    else:
-                        print(
-                            f'request {rid}: FOUND from Dev - '
-                            f'patient={req.patient_first_name} {req.patient_last_name}'
-                        )
-            await engine.dispose()
-
-        asyncio.run(_check())
+        asyncio.run(main())
         " < /dev/null
         EOF
