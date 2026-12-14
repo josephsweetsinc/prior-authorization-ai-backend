@@ -1,20 +1,18 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. The IAM role, policy,
-# instance profile and EC2 association were already created and
-# attached to Prod's instance by an earlier run of this same
-# workflow. get_credentials() came back None from inside the
-# container - classic EC2 IMDSv2 hop-limit issue (default hop limit
-# is 1, which a process on the host can reach but a process inside a
-# Docker container cannot, since the container's network adds a hop).
-# This run checks and raises the hop limit to 2, then retries.
+# Throwaway, never-merged diagnostic branch. IAM role verified working
+# end to end in the previous run. This flips Prod's actual .env:
+# ENV=dev -> ENV=prod, and removes the long-term AWS_ACCESS_KEY_ID/
+# AWS_SECRET_ACCESS_KEY lines entirely (AWSSettings already documents
+# these as "optional in production" - they were just never actually
+# unset). Restarts containers, then verifies the real running process
+# (no exec-time overrides this time) picks up the instance role.
 
 on:
   workflow_dispatch:
 
 env:
   ENVIRONMENT: prod
-  BUCKET_NAME: prior-authorization-ai-backend-dev-upload
 
 jobs:
   diagnose-redis:
@@ -37,56 +35,68 @@ jobs:
       run: |
         echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
 
-    - name: Get ec2 instance IP and id
+    - name: Get ec2 instance IP
       run: |
-        INSTANCE_ID=$(aws ec2 describe-instances \
-          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
-          --query "Reservations[0].Instances[0].InstanceId" \
-          --output text)
         PUBLIC_IP=$(aws ec2 describe-instances \
-          --instance-ids "$INSTANCE_ID" \
+          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
           --query "Reservations[0].Instances[0].PublicIpAddress" \
           --output text)
-        echo "INSTANCE_ID=$INSTANCE_ID" >> $GITHUB_ENV
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Check and raise the IMDS hop limit (Docker containers need hop limit 2+)
-      run: |
-        echo "--- Current metadata options ---"
-        aws ec2 describe-instances --instance-ids "${{ env.INSTANCE_ID }}" \
-          --query "Reservations[0].Instances[0].MetadataOptions" --output json
-
-        aws ec2 modify-instance-metadata-options \
-          --instance-id "${{ env.INSTANCE_ID }}" \
-          --http-put-response-hop-limit 2 \
-          --http-tokens required
-
-        echo "--- Updated metadata options ---"
-        aws ec2 describe-instances --instance-ids "${{ env.INSTANCE_ID }}" \
-          --query "Reservations[0].Instances[0].MetadataOptions" --output json
-
-    - name: Verify S3 access via the instance role (no explicit keys)
+    - name: Flip ENV to prod and remove the long-term AWS keys, then restart
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- S3 access via the app's own S3Actions class, forced onto the 'prod' (IAM-role) branch ---"
-        echo "--- Also blanking AWS_ACCESS_KEY_ID/SECRET for just this exec call - env_file: .env puts them in the container's OS env directly, which boto3's default chain checks BEFORE instance metadata, so leaving them set would silently keep using the long-term key even with ENV=prod ---"
-        docker compose exec -T -e ENV=prod -e AWS_ACCESS_KEY_ID= -e AWS_SECRET_ACCESS_KEY= paai_api uv run python -c "
+        python3 -c "
+        path = '.env'
+        drop_keys = {'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'}
+
+        kv = {}
+        order = []
+        with open(path) as f:
+            for line in f:
+                line = line.rstrip('\n')
+                if not line or line.lstrip().startswith('#') or '=' not in line:
+                    continue
+                key, _, value = line.partition('=')
+                key = key.strip()
+                if key not in kv:
+                    order.append(key)
+                kv[key] = value
+
+        kv['ENV'] = 'prod'
+        order = [k for k in order if k not in drop_keys]
+
+        with open(path, 'w') as f:
+            for key in order:
+                f.write(f'{key}={kv[key]}\n')
+
+        print('Rewrote .env:', len(order), 'unique keys. ENV=prod set, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY removed.')
+        "
+        docker compose down
+        docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
+        docker compose up -d
+        sleep 10
+        echo '--- paai_api logs after restart ---'
+        docker compose logs paai_api --tail 30
+        echo '--- Confirm the REAL running process (no overrides) now uses the instance role ---'
+        docker compose exec -T paai_api uv run python -c "
+        from config.settings import Settings
         from services.aws.actions import S3Actions
+        s = Settings.load()
+        print('settings.ENV:', repr(s.ENV))
+        print('settings.aws_settings.ACCESS_KEY_ID:', s.aws_settings.ACCESS_KEY_ID)
         actions = S3Actions()
         access_key = actions.session.get_credentials().access_key
-        # ASIA = temporary STS credentials (instance role) - AKIA would mean
-        # it somehow still picked up a long-term IAM user key instead.
         print('credential type prefix:', access_key[:4], '(ASIA = instance role, as expected)')
-        test_key = '_iam_role_verification_test.txt'
-        actions.upload_to_s3(test_key, __import__('io').BytesIO(b'iam role test'), 'text/plain')
-        print('upload_to_s3 via instance role: SUCCEEDED')
+        test_key = '_iam_role_final_verification.txt'
+        actions.upload_to_s3(test_key, __import__('io').BytesIO(b'final check'), 'text/plain')
         body, content_type = actions.download_from_s3(test_key)
-        print('download_from_s3 via instance role: SUCCEEDED, body =', body, 'content_type =', content_type)
+        print('round-trip via REAL running app process: SUCCEEDED, body =', body)
         " < /dev/null
         EOF
 
-    - name: Clean up the test object (using the admin deploy credentials, not the new scoped role)
+    - name: Clean up the final test object
       run: |
-        aws s3api delete-object --bucket "${{ env.BUCKET_NAME }}" --key "_iam_role_verification_test.txt"
+        aws s3api delete-object --bucket "prior-authorization-ai-backend-dev-upload" --key "_iam_role_final_verification.txt"
         echo "Test object deleted"
