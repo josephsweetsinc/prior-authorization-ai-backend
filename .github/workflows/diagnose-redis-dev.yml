@@ -1,12 +1,14 @@
 name: Diagnose Redis connectivity on Dev
 
 # Throwaway, never-merged diagnostic branch. Currently repurposed to
-# check Prod's actual ENV value - the new docs-gating fix (PR #149)
-# deployed, but app.docs_url is still '/docs' on the live Prod box,
-# meaning settings.ENV isn't literally the string 'prod' there. Only
-# prints that one key's value (not a secret, just an environment
-# label) plus a curl-free status check via Python's urllib instead of
-# curl (not installed in the paai_api image).
+# check whether Prod's EC2 instance has an IAM instance profile
+# attached, and if so what S3 permissions it has - before flipping
+# Prod's mislabeled ENV=dev to ENV=prod, since services/aws/base.py
+# switches from explicit AWS keys to IAM-role credentials based on
+# that exact flag, and getting this wrong would break S3 (uploads,
+# fax attachments) in production.
+#
+# Read-only - no changes made.
 
 on:
   workflow_dispatch:
@@ -26,73 +28,40 @@ jobs:
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         aws-region: ${{ secrets.AWS_REGION }}
 
-    - name: Get ssh key
-      run: |
-        echo "${{ secrets.SSH_KEY }}" > ../id_ed25519
-        chmod 600 ../id_ed25519
-
     - name: Get repo name
       run: |
         echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
 
-    - name: Get ec2 instance IP
+    - name: Get instance id and IAM instance profile
       run: |
-        PUBLIC_IP=$(aws ec2 describe-instances \
+        INSTANCE_ID=$(aws ec2 describe-instances \
           --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
-          --query "Reservations[0].Instances[0].PublicIpAddress" \
+          --query "Reservations[0].Instances[0].InstanceId" \
           --output text)
+        echo "Instance ID: $INSTANCE_ID"
 
-        echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
+        echo "--- IAM instance profile attached to this instance ---"
+        aws ec2 describe-instances \
+          --instance-ids "$INSTANCE_ID" \
+          --query "Reservations[0].Instances[0].IamInstanceProfile" \
+          --output json
 
-    - name: Check why docs are still enabled on Prod
+    - name: Check the S3 bucket this app uses is reachable via instance role
       run: |
-        ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
-        cd ~/prior-authorization-ai-backend
-        echo "--- ENV key as it literally appears in .env (not a secret, just an env label) ---"
-        grep '^ENV=' .env
-        echo "--- What settings.ENV resolves to inside the running container ---"
-        docker compose exec -T paai_api uv run python -c "
-        from config.settings import Settings
-        s = Settings.load()
-        print(repr(s.ENV))
-        " < /dev/null
-        echo "--- GET /Prod/docs via Python's urllib (curl isn't in this image) ---"
-        docker compose exec -T paai_api uv run python -c "
-        import urllib.request
-        try:
-            resp = urllib.request.urlopen('http://localhost:8000/Prod/docs')
-            print('status:', resp.status)
-        except urllib.error.HTTPError as e:
-            print('status:', e.code)
-        " < /dev/null
-        echo "--- POST /Prod/api/v1/auth/refresh with JSON body (bogus token - 401/403 expected, 422 would mean body isn't read) ---"
-        docker compose exec -T paai_api uv run python -c "
-        import urllib.request
-        import json
-        req = urllib.request.Request(
-            'http://localhost:8000/Prod/api/v1/auth/refresh',
-            data=json.dumps({'refresh_token': 'bogus'}).encode(),
-            headers={'Content-Type': 'application/json'},
-            method='POST',
-        )
-        try:
-            resp = urllib.request.urlopen(req)
-            print('status:', resp.status)
-        except urllib.error.HTTPError as e:
-            print('status:', e.code)
-        " < /dev/null
-        echo "--- POST /Prod/api/v1/auth/refresh with the OLD query-param form (should now be rejected, 422 expected) ---"
-        docker compose exec -T paai_api uv run python -c "
-        import urllib.request
-        req = urllib.request.Request(
-            'http://localhost:8000/Prod/api/v1/auth/refresh?refresh_token=bogus',
-            data=b'',
-            method='POST',
-        )
-        try:
-            resp = urllib.request.urlopen(req)
-            print('status:', resp.status)
-        except urllib.error.HTTPError as e:
-            print('status:', e.code)
-        " < /dev/null
-        EOF
+        echo "--- If an instance profile exists above, check what role it is and its attached policies ---"
+        PROFILE_ARN=$(aws ec2 describe-instances \
+          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
+          --query "Reservations[0].Instances[0].IamInstanceProfile.Arn" \
+          --output text)
+        echo "Instance profile ARN: $PROFILE_ARN"
+        if [ "$PROFILE_ARN" = "None" ] || [ -z "$PROFILE_ARN" ]; then
+          echo "NO IAM INSTANCE PROFILE ATTACHED - flipping ENV to prod would break S3 access"
+          exit 0
+        fi
+        PROFILE_NAME=$(basename "$PROFILE_ARN")
+        ROLE_NAME=$(aws iam get-instance-profile --instance-profile-name "$PROFILE_NAME" --query "InstanceProfile.Roles[0].RoleName" --output text)
+        echo "Role name: $ROLE_NAME"
+        echo "--- Attached managed policies ---"
+        aws iam list-attached-role-policies --role-name "$ROLE_NAME" --output json
+        echo "--- Inline policies ---"
+        aws iam list-role-policies --role-name "$ROLE_NAME" --output json
