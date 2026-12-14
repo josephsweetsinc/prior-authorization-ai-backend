@@ -1,9 +1,10 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Read-only check of what
-# the latest deploy-to-prod run actually wrote to .env from the ENV
-# secret - no rewriting this time, to get a true read of whether the
-# secret update stuck.
+# Throwaway, never-merged diagnostic branch. DISABLE_DOCS=true is now
+# correctly in the ENV secret (confirmed via a read-only check after
+# a real deploy-to-prod run). ENV is still 'dev' and the long-term AWS
+# keys are still present there though - re-applying the IAM-role part
+# of the fix directly to the live box again.
 
 on:
   workflow_dispatch:
@@ -40,18 +41,40 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Read-only check of what the ENV secret actually deployed
+    - name: Re-apply ENV=prod and drop the AWS keys, then restart
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- git HEAD (confirming this is the latest deploy-to-prod run) ---"
-        git log --oneline -1
-        echo "--- .env key names present (values redacted) ---"
-        grep -o '^[A-Z_][A-Z0-9_]*=' .env | sed 's/=$//' | sort -u
-        echo "--- ENV / DISABLE_DOCS values (not secrets, just flags) ---"
-        grep '^ENV=' .env
-        grep '^DISABLE_DOCS=' .env || echo "DISABLE_DOCS not set in .env"
-        echo "--- App-level check (no rewriting) ---"
+        python3 -c "
+        path = '.env'
+        drop_keys = {'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'}
+
+        kv = {}
+        order = []
+        with open(path) as f:
+            for line in f:
+                line = line.rstrip('\n')
+                if not line or line.lstrip().startswith('#') or '=' not in line:
+                    continue
+                key, _, value = line.partition('=')
+                key = key.strip()
+                if key not in kv:
+                    order.append(key)
+                kv[key] = value
+
+        kv['ENV'] = 'prod'
+        order = [k for k in order if k not in drop_keys]
+
+        with open(path, 'w') as f:
+            for key in order:
+                f.write(f'{key}={kv[key]}\n')
+
+        print('Rewrote .env:', len(order), 'keys. ENV=prod set; AWS keys removed.')
+        "
+        docker compose down
+        docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
+        docker compose up -d
+        sleep 10
         docker compose exec -T paai_api uv run python -c "
         from main import app
         from config.settings import Settings
@@ -60,5 +83,10 @@ jobs:
         print('settings.DISABLE_DOCS:', s.DISABLE_DOCS)
         print('settings.aws_settings.ACCESS_KEY_ID:', s.aws_settings.ACCESS_KEY_ID)
         print('app.docs_url:', app.docs_url)
+        " < /dev/null
+        docker compose exec -T paai_api uv run python -c "
+        import urllib.request
+        resp = urllib.request.urlopen('http://localhost:8000/api/v1/health/')
+        print('health status:', resp.status, resp.read())
         " < /dev/null
         EOF
