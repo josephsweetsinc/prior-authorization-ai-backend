@@ -3,9 +3,11 @@ name: Diagnose Redis connectivity on Dev
 # Throwaway, never-merged diagnostic branch. The IAM role, policy,
 # instance profile and EC2 association were already created and
 # attached to Prod's instance by an earlier run of this same
-# workflow. This run just verifies instance-role-based S3 access
-# actually works, using the app's real S3Actions class, before
-# touching Prod's .env at all.
+# workflow. get_credentials() came back None from inside the
+# container - classic EC2 IMDSv2 hop-limit issue (default hop limit
+# is 1, which a process on the host can reach but a process inside a
+# Docker container cannot, since the container's network adds a hop).
+# This run checks and raises the hop limit to 2, then retries.
 
 on:
   workflow_dispatch:
@@ -35,13 +37,33 @@ jobs:
       run: |
         echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
 
-    - name: Get ec2 instance IP
+    - name: Get ec2 instance IP and id
       run: |
-        PUBLIC_IP=$(aws ec2 describe-instances \
+        INSTANCE_ID=$(aws ec2 describe-instances \
           --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
+          --query "Reservations[0].Instances[0].InstanceId" \
+          --output text)
+        PUBLIC_IP=$(aws ec2 describe-instances \
+          --instance-ids "$INSTANCE_ID" \
           --query "Reservations[0].Instances[0].PublicIpAddress" \
           --output text)
+        echo "INSTANCE_ID=$INSTANCE_ID" >> $GITHUB_ENV
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
+
+    - name: Check and raise the IMDS hop limit (Docker containers need hop limit 2+)
+      run: |
+        echo "--- Current metadata options ---"
+        aws ec2 describe-instances --instance-ids "${{ env.INSTANCE_ID }}" \
+          --query "Reservations[0].Instances[0].MetadataOptions" --output json
+
+        aws ec2 modify-instance-metadata-options \
+          --instance-id "${{ env.INSTANCE_ID }}" \
+          --http-put-response-hop-limit 2 \
+          --http-tokens required
+
+        echo "--- Updated metadata options ---"
+        aws ec2 describe-instances --instance-ids "${{ env.INSTANCE_ID }}" \
+          --query "Reservations[0].Instances[0].MetadataOptions" --output json
 
     - name: Verify S3 access via the instance role (no explicit keys)
       run: |
