@@ -1,14 +1,13 @@
 name: Diagnose Redis connectivity on Dev
 
 # Throwaway, never-merged diagnostic branch. Currently repurposed to
-# check whether Prod's EC2 instance has an IAM instance profile
-# attached, and if so what S3 permissions it has - before flipping
-# Prod's mislabeled ENV=dev to ENV=prod, since services/aws/base.py
-# switches from explicit AWS keys to IAM-role credentials based on
-# that exact flag, and getting this wrong would break S3 (uploads,
-# fax attachments) in production.
+# check (a) the deploy credentials' own IAM permissions, so we know
+# whether they can create an IAM role/instance profile at all, and
+# (b) the S3 bucket name Prod actually uses (not a secret, just a
+# resource name) - groundwork for giving Prod's EC2 instance a proper
+# IAM role instead of explicit AWS keys.
 #
-# Read-only - no changes made.
+# Read-only - no resources created or changed.
 
 on:
   workflow_dispatch:
@@ -28,40 +27,42 @@ jobs:
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         aws-region: ${{ secrets.AWS_REGION }}
 
+    - name: Get ssh key
+      run: |
+        echo "${{ secrets.SSH_KEY }}" > ../id_ed25519
+        chmod 600 ../id_ed25519
+
     - name: Get repo name
       run: |
         echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
 
-    - name: Get instance id and IAM instance profile
+    - name: Who are these deploy credentials and what can they do with IAM
       run: |
-        INSTANCE_ID=$(aws ec2 describe-instances \
-          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
-          --query "Reservations[0].Instances[0].InstanceId" \
-          --output text)
-        echo "Instance ID: $INSTANCE_ID"
+        echo "--- Caller identity ---"
+        aws sts get-caller-identity
 
-        echo "--- IAM instance profile attached to this instance ---"
-        aws ec2 describe-instances \
-          --instance-ids "$INSTANCE_ID" \
-          --query "Reservations[0].Instances[0].IamInstanceProfile" \
-          --output json
+        echo "--- Can we list/create IAM roles? (dry checks) ---"
+        aws iam list-roles --max-items 1 --output json > /dev/null && echo "iam:ListRoles OK" || echo "iam:ListRoles DENIED"
 
-    - name: Check the S3 bucket this app uses is reachable via instance role
+        echo "--- Simulate the key IAM calls we'd need ---"
+        CALLER_ARN=$(aws sts get-caller-identity --query Arn --output text)
+        aws iam simulate-principal-policy \
+          --policy-source-arn "$CALLER_ARN" \
+          --action-names iam:CreateRole iam:CreatePolicy iam:AttachRolePolicy iam:CreateInstanceProfile iam:AddRoleToInstanceProfile iam:PassRole ec2:AssociateIamInstanceProfile \
+          --output json || echo "simulate-principal-policy call itself failed/denied"
+
+    - name: Get ec2 instance IP and bucket name
       run: |
-        echo "--- If an instance profile exists above, check what role it is and its attached policies ---"
-        PROFILE_ARN=$(aws ec2 describe-instances \
+        PUBLIC_IP=$(aws ec2 describe-instances \
           --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
-          --query "Reservations[0].Instances[0].IamInstanceProfile.Arn" \
+          --query "Reservations[0].Instances[0].PublicIpAddress" \
           --output text)
-        echo "Instance profile ARN: $PROFILE_ARN"
-        if [ "$PROFILE_ARN" = "None" ] || [ -z "$PROFILE_ARN" ]; then
-          echo "NO IAM INSTANCE PROFILE ATTACHED - flipping ENV to prod would break S3 access"
-          exit 0
-        fi
-        PROFILE_NAME=$(basename "$PROFILE_ARN")
-        ROLE_NAME=$(aws iam get-instance-profile --instance-profile-name "$PROFILE_NAME" --query "InstanceProfile.Roles[0].RoleName" --output text)
-        echo "Role name: $ROLE_NAME"
-        echo "--- Attached managed policies ---"
-        aws iam list-attached-role-policies --role-name "$ROLE_NAME" --output json
-        echo "--- Inline policies ---"
-        aws iam list-role-policies --role-name "$ROLE_NAME" --output json
+        echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
+
+        ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@$PUBLIC_IP << 'EOF'
+        cd ~/prior-authorization-ai-backend
+        echo "--- AWS_BUCKET_NAME (not a secret, just a resource name) ---"
+        grep '^AWS_BUCKET_NAME=' .env
+        echo "--- AWS_REGION ---"
+        grep '^AWS_REGION=' .env
+        EOF
