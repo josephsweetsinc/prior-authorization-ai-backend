@@ -1,12 +1,12 @@
 name: Diagnose Redis connectivity on Dev
 
 # Throwaway, never-merged diagnostic branch. Currently repurposed to
-# verify PR #149's two security fixes are actually live on Prod:
-# docs/openapi disabled, and /auth/refresh rejecting the old
-# query-param form while accepting a JSON body.
-#
-# Read-only - makes a couple of localhost curl calls inside the Prod
-# container, nothing external. Safe to run any time.
+# check Prod's actual ENV value - the new docs-gating fix (PR #149)
+# deployed, but app.docs_url is still '/docs' on the live Prod box,
+# meaning settings.ENV isn't literally the string 'prod' there. Only
+# prints that one key's value (not a secret, just an environment
+# label) plus a curl-free status check via Python's urllib instead of
+# curl (not installed in the paai_api image).
 
 on:
   workflow_dispatch:
@@ -44,23 +44,55 @@ jobs:
 
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Verify the security fixes are live
+    - name: Check why docs are still enabled on Prod
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- git HEAD on this box ---"
-        git log --oneline -1
-        echo "--- app.docs_url / redoc_url / openapi_url as this process sees them ---"
+        echo "--- ENV key as it literally appears in .env (not a secret, just an env label) ---"
+        grep '^ENV=' .env
+        echo "--- What settings.ENV resolves to inside the running container ---"
         docker compose exec -T paai_api uv run python -c "
-        from main import app
-        print('docs_url:', app.docs_url)
-        print('redoc_url:', app.redoc_url)
-        print('openapi_url:', app.openapi_url)
+        from config.settings import Settings
+        s = Settings.load()
+        print(repr(s.ENV))
         " < /dev/null
-        echo "--- GET /Prod/docs from inside the container (should 404/None-route, not 200) ---"
-        docker compose exec -T paai_api curl -s -o /dev/null -w 'status=%{http_code}\n' http://localhost:8000/Prod/docs
-        echo "--- POST /Prod/api/v1/auth/refresh with the OLD query-param form (should now be rejected) ---"
-        docker compose exec -T paai_api curl -s -o /dev/null -w 'status=%{http_code}\n' -X POST 'http://localhost:8000/Prod/api/v1/auth/refresh?refresh_token=bogus'
-        echo "--- POST /Prod/api/v1/auth/refresh with the NEW JSON body form (should reach the handler - 401/403 on a bogus token is fine, 422 would mean the body isn't being read) ---"
-        docker compose exec -T paai_api curl -s -o /dev/null -w 'status=%{http_code}\n' -X POST http://localhost:8000/Prod/api/v1/auth/refresh -H 'Content-Type: application/json' -d '{"refresh_token": "bogus"}'
+        echo "--- GET /Prod/docs via Python's urllib (curl isn't in this image) ---"
+        docker compose exec -T paai_api uv run python -c "
+        import urllib.request
+        try:
+            resp = urllib.request.urlopen('http://localhost:8000/Prod/docs')
+            print('status:', resp.status)
+        except urllib.error.HTTPError as e:
+            print('status:', e.code)
+        " < /dev/null
+        echo "--- POST /Prod/api/v1/auth/refresh with JSON body (bogus token - 401/403 expected, 422 would mean body isn't read) ---"
+        docker compose exec -T paai_api uv run python -c "
+        import urllib.request
+        import json
+        req = urllib.request.Request(
+            'http://localhost:8000/Prod/api/v1/auth/refresh',
+            data=json.dumps({'refresh_token': 'bogus'}).encode(),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        try:
+            resp = urllib.request.urlopen(req)
+            print('status:', resp.status)
+        except urllib.error.HTTPError as e:
+            print('status:', e.code)
+        " < /dev/null
+        echo "--- POST /Prod/api/v1/auth/refresh with the OLD query-param form (should now be rejected, 422 expected) ---"
+        docker compose exec -T paai_api uv run python -c "
+        import urllib.request
+        req = urllib.request.Request(
+            'http://localhost:8000/Prod/api/v1/auth/refresh?refresh_token=bogus',
+            data=b'',
+            method='POST',
+        )
+        try:
+            resp = urllib.request.urlopen(req)
+            print('status:', resp.status)
+        except urllib.error.HTTPError as e:
+            print('status:', e.code)
+        " < /dev/null
         EOF
