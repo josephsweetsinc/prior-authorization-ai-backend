@@ -1,25 +1,15 @@
 name: Diagnose Redis connectivity on Dev
 
 # Throwaway, never-merged diagnostic branch. Currently repurposed to
-# point Dev's live .env at its own, newly-forked Neon database branch
-# ("dev", forked from the "production" branch both Dev and Prod used
-# to share) instead of the one it currently shares with Prod. Prod's
-# .env is untouched - Prod already points at the "production" branch,
-# which keeps that exact identity, so this is zero-risk for Prod.
+# check the RingCentral account for existing phone numbers/extensions
+# and basic service-plan info, to answer whether a second number for
+# Dev's own fax line can just be added to the existing account or
+# needs a plan change/new account.
 #
-# The new DB_URL is passed as a dispatch-time input, never committed
-# to this file. Note: this workflow's RUN log necessarily contains it
-# anyway (GitHub Actions echoes the whole SSH heredoc verbatim) -
-# that's a brand new, Dev-only Neon role with no production data risk,
-# acceptable for a one-off, but treat this run's log as sensitive
-# until the matching DEV_ENV GitHub secret is saved from it.
+# Read-only - no changes made. Safe to run any time.
 
 on:
   workflow_dispatch:
-    inputs:
-      db_url:
-        description: 'New DB_URL for Dev (dispatch-time input, never committed)'
-        required: true
 
 env:
   ENVIRONMENT: dev
@@ -54,51 +44,61 @@ jobs:
 
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Point Dev at its own Neon branch and restart
+    - name: Check RingCentral account phone numbers and service plan
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        python3 -c "
-        path = '.env'
-        new_db_url = '${{ inputs.db_url }}'
-
-        kv = {}
-        order = []
-        with open(path) as f:
-            for line in f:
-                line = line.rstrip('\n')
-                if not line or line.lstrip().startswith('#') or '=' not in line:
-                    continue
-                key, _, value = line.partition('=')
-                key = key.strip()
-                if key not in kv:
-                    order.append(key)
-                kv[key] = value
-
-        kv['DB_URL'] = new_db_url
-
-        with open(path, 'w') as f:
-            for key in order:
-                f.write(f'{key}={kv[key]}\n')
-
-        print('Rewrote .env:', len(order), 'unique keys (deduplicated, last value wins), DB_URL replaced')
-        "
-        docker compose down
-        docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
-        docker compose up -d
-        sleep 8
-        echo '--- paai_api logs after restart (confirming it connected to the new DB) ---'
-        docker compose logs paai_api --tail 40
-        echo '--- schema sanity check against the new branch ---'
+        echo "--- Account service plan / brand ---"
         docker compose exec -T paai_api uv run python -c "
         import asyncio
-        from config.database import async_session_maker
-        from sqlalchemy import text
+        from services.fax.ringcentral_client import RingCentralClient
 
         async def main():
-            async with async_session_maker() as session:
-                result = await session.execute(text('SELECT count(*) FROM incoming_faxes'))
-                print('incoming_faxes row count on this (new) branch:', result.scalar())
+            client = RingCentralClient()
+            try:
+                resp = await client._authenticated_get('/restapi/v1.0/account/~')
+                data = resp.json()
+                print('account id:', data.get('id'))
+                print('status:', data.get('status'))
+                print('service plan:', data.get('serviceInfo', {}).get('brand', {}).get('name'))
+            finally:
+                await client.aclose()
+
+        asyncio.run(main())
+        " < /dev/null
+        echo "--- Phone numbers currently on the account ---"
+        docker compose exec -T paai_api uv run python -c "
+        import asyncio
+        from services.fax.ringcentral_client import RingCentralClient
+
+        async def main():
+            client = RingCentralClient()
+            try:
+                resp = await client._authenticated_get('/restapi/v1.0/account/~/phone-number?perPage=100')
+                data = resp.json()
+                print('total numbers:', data.get('paging', {}).get('totalElements'))
+                for r in data.get('records', []):
+                    print('number:', r.get('phoneNumber'), '| usage:', r.get('usageType'), '| type:', r.get('type'), '| features:', r.get('features'), '| status:', r.get('status'))
+            finally:
+                await client.aclose()
+
+        asyncio.run(main())
+        " < /dev/null
+        echo "--- Extensions on the account ---"
+        docker compose exec -T paai_api uv run python -c "
+        import asyncio
+        from services.fax.ringcentral_client import RingCentralClient
+
+        async def main():
+            client = RingCentralClient()
+            try:
+                resp = await client._authenticated_get('/restapi/v1.0/account/~/extension?perPage=100')
+                data = resp.json()
+                print('total extensions:', data.get('paging', {}).get('totalElements'))
+                for r in data.get('records', []):
+                    print('ext:', r.get('extensionNumber'), '| type:', r.get('type'), '| name:', r.get('name'), '| status:', r.get('status'))
+            finally:
+                await client.aclose()
 
         asyncio.run(main())
         " < /dev/null
