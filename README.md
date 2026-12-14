@@ -340,7 +340,8 @@ This project includes automated deployment to AWS EC2 using Terraform and GitHub
 2. GitHub repository secrets configured:
    - `SSH_KEY` - Private SSH key for server access
    - `SSH_KEY_PUB` - Public SSH key
-   - `ENV` - Production environment variables (.env file content)
+   - `ENV` - Production environment variables (.env file content). Used only by "Deploy changes to Prod". Points at the "production" Neon branch.
+   - `DEV_ENV` - Dev environment variables (.env file content). Used only by "Deploy changes to Dev". Points at its own, separate "dev" Neon branch - Dev and Prod used to share the same database via a single `ENV` secret; this was split out to stop that.
    - `AWS_ACCESS_KEY_ID` - AWS IAM access key
    - `AWS_SECRET_ACCESS_KEY` - AWS IAM secret key
    - `AWS_REGION` - AWS region (e.g., us-east-1)
