@@ -219,3 +219,71 @@ class TestFaxAdminEndpoints:
         mock_link.assert_awaited_once_with(
             fax_id=1, request_id=42, matched_by_user_id=mock_admin.id
         )
+
+    @pytest.mark.asyncio
+    async def test_retry_fax_draft_success(
+        self,
+        client: TestClient,
+        mock_admin,
+        auth_headers,
+        sample_fax_schema,
+    ):
+        """Test retrying draft creation for an unresolved fax."""
+
+        async def get_admin_override():
+            return mock_admin
+
+        app.dependency_overrides[get_admin_user_from_token] = (
+            get_admin_override
+        )
+
+        with (
+            patch(
+                'services.ambulance_request.AmbulanceRequestService'
+                '.retry_draft_from_fax',
+                new_callable=AsyncMock,
+            ) as mock_retry,
+            patch(
+                'services.fax.fax_service.FaxService.get_fax',
+                new_callable=AsyncMock,
+            ) as mock_get,
+        ):
+            mock_retry.return_value = None
+            mock_get.return_value = sample_fax_schema
+            response = client.post(
+                '/Prod/api/v1/fax/1/retry-draft', headers=auth_headers
+            )
+
+        assert response.status_code == 200
+        assert response.json()['id'] == 1
+        mock_retry.assert_awaited_once_with(1)
+        mock_get.assert_awaited_once_with(1)
+
+    @pytest.mark.asyncio
+    async def test_retry_fax_draft_not_retryable(
+        self,
+        client: TestClient,
+        mock_admin,
+        auth_headers,
+    ):
+        """Test that retrying a fax not currently unresolved is rejected."""
+        from exceptions import FaxNotRetryableException
+
+        async def get_admin_override():
+            return mock_admin
+
+        app.dependency_overrides[get_admin_user_from_token] = (
+            get_admin_override
+        )
+
+        with patch(
+            'services.ambulance_request.AmbulanceRequestService'
+            '.retry_draft_from_fax',
+            new_callable=AsyncMock,
+        ) as mock_retry:
+            mock_retry.side_effect = FaxNotRetryableException
+            response = client.post(
+                '/Prod/api/v1/fax/1/retry-draft', headers=auth_headers
+            )
+
+        assert response.status_code == 409

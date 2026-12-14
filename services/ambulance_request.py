@@ -28,6 +28,8 @@ from exceptions import (
     AmbulanceRequestNotFoundException,
     AmbulanceRequestPDFGenerationException,
     AmbulanceRequestPermissionException,
+    FaxNotFoundException,
+    FaxNotRetryableException,
     IncorrectFileSizeException,
     UnknownFiletypeException,
 )
@@ -732,6 +734,53 @@ class AmbulanceRequestService(BaseService):
             fax_id,
         )
         return draft_request
+
+    async def retry_draft_from_fax(
+        self,
+        fax_id: int,
+    ) -> AmbulanceRequest | None:
+        """Manually retry automatic draft creation for an unresolved fax.
+
+        create_draft_request_from_fax only ever picks up faxes still
+        at RECEIVED, so a fax that already fell through to UNRESOLVED
+        (failed extraction, no admin to own the draft, or an
+        unexpected error) is never looked at again on its own - an
+        admin triggers this from the fax inbox once they've addressed
+        whatever caused that (e.g. the AI extraction service was
+        down), instead of re-keying the referral by hand.
+
+        Args:
+            fax_id: ID of the unresolved fax to retry.
+
+        Returns:
+            AmbulanceRequest | None: The created draft, or None if
+                extraction still didn't succeed this time (the fax is
+                left at UNRESOLVED again, same as the original
+                auto-processing attempt).
+
+        Raises:
+            FaxNotFoundException: If the fax does not exist.
+            FaxNotRetryableException: If the fax is not currently
+                UNRESOLVED (e.g. already retried concurrently, already
+                linked to a request, or still mid-auto-processing).
+
+        """
+        fax = await self._incoming_fax_dao.get_by_id(fax_id)
+        if not fax:
+            raise FaxNotFoundException
+
+        if fax.status != FaxStatus.UNRESOLVED:
+            raise FaxNotRetryableException
+
+        reclaimed = await self._incoming_fax_dao.reclaim_for_retry(
+            fax_id=fax_id
+        )
+        if not reclaimed:
+            await self._session.rollback()
+            raise FaxNotRetryableException
+        await self._session.commit()
+
+        return await self.create_draft_request_from_fax(fax_id)
 
     async def create_request(  # noqa: C901,PLR0912, PLR0915
         self,

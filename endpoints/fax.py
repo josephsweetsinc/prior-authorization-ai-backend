@@ -16,7 +16,7 @@ from schemas.fax import (
     IncomingFaxResponseSchema,
     LinkFaxToRequestSchema,
 )
-from services import FaxService
+from services import AmbulanceRequestService, FaxService
 
 logger = logging.getLogger(__name__)
 
@@ -183,3 +183,44 @@ async def link_fax_to_request(
         request_id=link_data.request_id,
         matched_by_user_id=user.id,
     )
+
+
+@fax_router.post(
+    '/{fax_id}/retry-draft',
+    description=(
+        'Retry automatic draft request creation for an unresolved '
+        'fax (admin only)'
+    ),
+    summary='Retry fax draft creation',
+    response_model=IncomingFaxResponseSchema,
+)
+@exception_handler
+async def retry_fax_draft(
+    fax_id: int,
+    user: Annotated[User, Security(get_admin_user_from_token)],
+    ambulance_request_service: Annotated[
+        AmbulanceRequestService, Depends(get_service(AmbulanceRequestService))
+    ],
+    fax_service: Annotated[FaxService, Depends(get_service(FaxService))],
+) -> IncomingFaxResponseSchema:
+    """Retry automatic draft creation for an unresolved fax (admin only).
+
+    Only faxes currently marked unresolved are eligible - this is not
+    a general-purpose reprocessing endpoint, just a manual nudge for
+    the same automatic pipeline a webhook-triggered fax already went
+    through once.
+
+    Args:
+        fax_id: ID of the unresolved fax to retry.
+        user: Current authenticated admin user.
+        ambulance_request_service: Ambulance request service.
+        fax_service: Fax service.
+
+    Returns:
+        IncomingFaxResponseSchema: The fax's state after the retry -
+            matched to a new draft request on success, or unresolved
+            again if extraction still didn't succeed.
+
+    """
+    await ambulance_request_service.retry_draft_from_fax(fax_id)
+    return await fax_service.get_fax(fax_id)

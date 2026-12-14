@@ -232,6 +232,42 @@ class IncomingFaxDAO(BaseDAO):
         await self._session.flush()
         return await self.get_by_id(fax_id)
 
+    async def reclaim_for_retry(
+        self,
+        *,
+        fax_id: int,
+    ) -> IncomingFax | None:
+        """Atomically move a fax from UNRESOLVED back to RECEIVED.
+
+        Mirrors claim_from_received's concurrency guard, in reverse:
+        the UPDATE's WHERE clause only matches a fax still at
+        UNRESOLVED, so two concurrent retry requests for the same
+        fax_id can't both win the claim and run extraction twice.
+
+        Args:
+            fax_id: ID of the fax to reclaim.
+
+        Returns:
+            IncomingFax | None: The updated fax if this call won the
+                claim, or None if the fax was not at UNRESOLVED
+                (already reclaimed by a concurrent call, moved on by
+                auto-processing, or not found).
+
+        """
+        stmt = (
+            update(IncomingFax)
+            .where(
+                IncomingFax.id == fax_id,
+                IncomingFax.status == FaxStatus.UNRESOLVED,
+            )
+            .values(status=FaxStatus.RECEIVED)
+        )
+        result = await self._session.execute(stmt)
+        if result.rowcount == 0:
+            return None
+        await self._session.flush()
+        return await self.get_by_id(fax_id)
+
     async def link_to_request(
         self,
         *,
