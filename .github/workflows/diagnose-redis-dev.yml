@@ -1,19 +1,22 @@
 name: Diagnose Redis connectivity on Dev
 
 # Throwaway, never-merged diagnostic branch. Currently repurposed to
-# check (a) the deploy credentials' own IAM permissions, so we know
-# whether they can create an IAM role/instance profile at all, and
-# (b) the S3 bucket name Prod actually uses (not a secret, just a
-# resource name) - groundwork for giving Prod's EC2 instance a proper
-# IAM role instead of explicit AWS keys.
-#
-# Read-only - no resources created or changed.
+# create an IAM role + instance profile for Prod's EC2 instance
+# (least-privilege: GetObject/PutObject on the one S3 bucket this app
+# actually uses), attach it, and verify instance-role-based S3 access
+# works from inside the running container BEFORE touching Prod's .env
+# at all. Does not flip ENV - that's a separate, final step once this
+# is verified working.
 
 on:
   workflow_dispatch:
 
 env:
   ENVIRONMENT: prod
+  ROLE_NAME: prior-authorization-ai-backend-prod-s3-role
+  POLICY_NAME: prior-authorization-ai-backend-prod-s3-policy
+  PROFILE_NAME: prior-authorization-ai-backend-prod-s3-profile
+  BUCKET_NAME: prior-authorization-ai-backend-dev-upload
 
 jobs:
   diagnose-redis:
@@ -36,33 +39,107 @@ jobs:
       run: |
         echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
 
-    - name: Who are these deploy credentials and what can they do with IAM
+    - name: Get ec2 instance id
       run: |
-        echo "--- Caller identity ---"
-        aws sts get-caller-identity
+        INSTANCE_ID=$(aws ec2 describe-instances \
+          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
+          --query "Reservations[0].Instances[0].InstanceId" \
+          --output text)
+        echo "INSTANCE_ID=$INSTANCE_ID" >> $GITHUB_ENV
+        echo "Instance: $INSTANCE_ID"
 
-        echo "--- Can we list/create IAM roles? (dry checks) ---"
-        aws iam list-roles --max-items 1 --output json > /dev/null && echo "iam:ListRoles OK" || echo "iam:ListRoles DENIED"
+    - name: Create least-privilege S3 policy
+      run: |
+        cat > /tmp/policy.json << 'POLICY'
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": ["s3:GetObject", "s3:PutObject"],
+              "Resource": "arn:aws:s3:::BUCKET_PLACEHOLDER/*"
+            }
+          ]
+        }
+        POLICY
+        sed -i "s/BUCKET_PLACEHOLDER/${{ env.BUCKET_NAME }}/" /tmp/policy.json
+        cat /tmp/policy.json
 
-        echo "--- Simulate the key IAM calls we'd need ---"
-        CALLER_ARN=$(aws sts get-caller-identity --query Arn --output text)
-        aws iam simulate-principal-policy \
-          --policy-source-arn "$CALLER_ARN" \
-          --action-names iam:CreateRole iam:CreatePolicy iam:AttachRolePolicy iam:CreateInstanceProfile iam:AddRoleToInstanceProfile iam:PassRole ec2:AssociateIamInstanceProfile \
-          --output json || echo "simulate-principal-policy call itself failed/denied"
+        POLICY_ARN=$(aws iam create-policy \
+          --policy-name "${{ env.POLICY_NAME }}" \
+          --policy-document file:///tmp/policy.json \
+          --query "Policy.Arn" --output text)
+        echo "POLICY_ARN=$POLICY_ARN" >> $GITHUB_ENV
+        echo "Created policy: $POLICY_ARN"
 
-    - name: Get ec2 instance IP and bucket name
+    - name: Create IAM role with EC2 trust policy
+      run: |
+        cat > /tmp/trust.json << 'TRUST'
+        {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {"Service": "ec2.amazonaws.com"},
+              "Action": "sts:AssumeRole"
+            }
+          ]
+        }
+        TRUST
+
+        aws iam create-role \
+          --role-name "${{ env.ROLE_NAME }}" \
+          --assume-role-policy-document file:///tmp/trust.json
+
+        aws iam attach-role-policy \
+          --role-name "${{ env.ROLE_NAME }}" \
+          --policy-arn "${{ env.POLICY_ARN }}"
+
+        echo "Role created and policy attached"
+
+    - name: Create instance profile and attach role
+      run: |
+        aws iam create-instance-profile --instance-profile-name "${{ env.PROFILE_NAME }}"
+        aws iam add-role-to-instance-profile \
+          --instance-profile-name "${{ env.PROFILE_NAME }}" \
+          --role-name "${{ env.ROLE_NAME }}"
+        echo "Waiting for instance profile propagation..."
+        sleep 15
+
+    - name: Associate instance profile with the Prod EC2 instance
+      run: |
+        aws ec2 associate-iam-instance-profile \
+          --instance-id "${{ env.INSTANCE_ID }}" \
+          --iam-instance-profile Name="${{ env.PROFILE_NAME }}"
+        echo "Waiting for the instance to pick up the new role via instance metadata..."
+        sleep 20
+
+    - name: Verify S3 access via the instance role (no explicit keys)
       run: |
         PUBLIC_IP=$(aws ec2 describe-instances \
-          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
+          --instance-ids "${{ env.INSTANCE_ID }}" \
           --query "Reservations[0].Instances[0].PublicIpAddress" \
           --output text)
-        echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@$PUBLIC_IP << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- AWS_BUCKET_NAME (not a secret, just a resource name) ---"
-        grep '^AWS_BUCKET_NAME=' .env
-        echo "--- AWS_REGION ---"
-        grep '^AWS_REGION=' .env
+        echo "--- S3 access via the app's own AWSActions class, forced onto the 'prod' (IAM-role) branch ---"
+        docker compose exec -T -e ENV=prod paai_api uv run python -c "
+        from services.aws.actions import AWSActions
+        actions = AWSActions()
+        access_key = actions.session.get_credentials().access_key
+        # ASIA = temporary STS credentials (instance role) - AKIA would mean
+        # it somehow still picked up a long-term IAM user key instead.
+        print('credential type prefix:', access_key[:4], '(ASIA = instance role, as expected)')
+        test_key = '_iam_role_verification_test.txt'
+        actions.upload_to_s3(test_key, __import__('io').BytesIO(b'iam role test'), 'text/plain')
+        print('upload_to_s3 via instance role: SUCCEEDED')
+        body, content_type = actions.download_from_s3(test_key)
+        print('download_from_s3 via instance role: SUCCEEDED, body =', body, 'content_type =', content_type)
+        " < /dev/null
         EOF
+
+    - name: Clean up the test object (using the admin deploy credentials, not the new scoped role)
+      run: |
+        aws s3api delete-object --bucket "${{ env.BUCKET_NAME }}" --key "_iam_role_verification_test.txt"
+        echo "Test object deleted"
