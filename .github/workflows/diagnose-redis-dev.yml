@@ -1,15 +1,25 @@
 name: Diagnose Redis connectivity on Dev
 
 # Throwaway, never-merged diagnostic branch. Currently repurposed to
-# check the shape of Dev's deployed .env (key names only, never
-# values) ahead of pointing Dev at its own, newly-split Neon database
-# branch instead of the one it currently shares with Prod.
+# point Dev's live .env at its own, newly-forked Neon database branch
+# ("dev", forked from the "production" branch both Dev and Prod used
+# to share) instead of the one it currently shares with Prod. Prod's
+# .env is untouched - Prod already points at the "production" branch,
+# which keeps that exact identity, so this is zero-risk for Prod.
 #
-# Read-only - prints key names from .env, never values. Safe to run
-# any time.
+# The new DB_URL is passed as a dispatch-time input, never committed
+# to this file. Note: this workflow's RUN log necessarily contains it
+# anyway (GitHub Actions echoes the whole SSH heredoc verbatim) -
+# that's a brand new, Dev-only Neon role with no production data risk,
+# acceptable for a one-off, but treat this run's log as sensitive
+# until the matching DEV_ENV GitHub secret is saved from it.
 
 on:
   workflow_dispatch:
+    inputs:
+      db_url:
+        description: 'New DB_URL for Dev (dispatch-time input, never committed)'
+        required: true
 
 env:
   ENVIRONMENT: dev
@@ -44,10 +54,52 @@ jobs:
 
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Print .env key names only (never values)
+    - name: Point Dev at its own Neon branch and restart
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- .env key names (values redacted) ---"
-        grep -o '^[A-Z_][A-Z0-9_]*=' .env | sed 's/=$//'
+        python3 -c "
+        path = '.env'
+        new_db_url = '${{ inputs.db_url }}'
+
+        kv = {}
+        order = []
+        with open(path) as f:
+            for line in f:
+                line = line.rstrip('\n')
+                if not line or line.lstrip().startswith('#') or '=' not in line:
+                    continue
+                key, _, value = line.partition('=')
+                key = key.strip()
+                if key not in kv:
+                    order.append(key)
+                kv[key] = value
+
+        kv['DB_URL'] = new_db_url
+
+        with open(path, 'w') as f:
+            for key in order:
+                f.write(f'{key}={kv[key]}\n')
+
+        print('Rewrote .env:', len(order), 'unique keys (deduplicated, last value wins), DB_URL replaced')
+        "
+        docker compose down
+        docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
+        docker compose up -d
+        sleep 8
+        echo '--- paai_api logs after restart (confirming it connected to the new DB) ---'
+        docker compose logs paai_api --tail 40
+        echo '--- schema sanity check against the new branch ---'
+        docker compose exec -T paai_api uv run python -c "
+        import asyncio
+        from config.database import async_session_maker
+        from sqlalchemy import text
+
+        async def main():
+            async with async_session_maker() as session:
+                result = await session.execute(text('SELECT count(*) FROM incoming_faxes'))
+                print('incoming_faxes row count on this (new) branch:', result.scalar())
+
+        asyncio.run(main())
+        " < /dev/null
         EOF
