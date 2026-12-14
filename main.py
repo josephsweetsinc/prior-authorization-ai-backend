@@ -16,7 +16,14 @@ configure_logging()
 # The OpenAPI schema and its docs UIs expose every route and schema in
 # an app that handles Medicare MBIs, DOBs and other PHI - fine for
 # dev/local, but not something to leave publicly browsable in prod.
-_docs_enabled = settings.ENV != 'prod'
+#
+# Deliberately its own setting rather than gated on settings.ENV ==
+# 'prod': Prod's own .env has ENV=dev baked in (a pre-existing,
+# separate mislabeling - services/aws/base.py also branches on this
+# exact flag to decide between explicit AWS keys and IAM-role
+# credentials, and Prod's EC2 instance has no IAM instance profile
+# attached, so "fixing" that label would break S3 access instead).
+_docs_enabled = not settings.DISABLE_DOCS
 
 app = FastAPI(
     title=settings.API_TITLE,

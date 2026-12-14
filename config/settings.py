@@ -316,6 +316,7 @@ class Settings(BaseSettings):
         ENV: Current environment (dev, prod, etc.).
         LOG_LEVEL: Logging level (DEBUG, INFO, WARNING, ERROR).
         DEBUG: Whether debug mode is enabled.
+        DISABLE_DOCS: Whether to disable /docs, /redoc, /openapi.json.
         token_settings: Nested token configuration.
         database_settings: Nested database configuration.
         logging_settings: Nested logging configuration.
@@ -337,6 +338,11 @@ class Settings(BaseSettings):
     ENV: str = env_mode
     LOG_LEVEL: str = 'INFO'
     DEBUG: bool = False
+
+    # Whether to disable the FastAPI docs UIs (/docs, /redoc) and the
+    # OpenAPI schema (/openapi.json). Kept separate from ENV - see
+    # main.py's comment on why.
+    DISABLE_DOCS: bool = False
 
     # Expiration reminder settings
     REMINDER_DAYS: list[int] = [30, 15, 7]
