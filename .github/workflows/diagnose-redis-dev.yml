@@ -1,10 +1,9 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. DISABLE_DOCS=true is now
-# correctly in the ENV secret (confirmed via a read-only check after
-# a real deploy-to-prod run). ENV is still 'dev' and the long-term AWS
-# keys are still present there though - re-applying the IAM-role part
-# of the fix directly to the live box again.
+# Throwaway, never-merged diagnostic branch. Read-only check of what
+# the latest deploy-to-prod run actually wrote to .env from the ENV
+# secret - no rewriting, to get a true read of whether the secret
+# update stuck this time.
 
 on:
   workflow_dispatch:
@@ -41,40 +40,18 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Re-apply ENV=prod and drop the AWS keys, then restart
+    - name: Read-only check of what the ENV secret actually deployed
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        python3 -c "
-        path = '.env'
-        drop_keys = {'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'}
-
-        kv = {}
-        order = []
-        with open(path) as f:
-            for line in f:
-                line = line.rstrip('\n')
-                if not line or line.lstrip().startswith('#') or '=' not in line:
-                    continue
-                key, _, value = line.partition('=')
-                key = key.strip()
-                if key not in kv:
-                    order.append(key)
-                kv[key] = value
-
-        kv['ENV'] = 'prod'
-        order = [k for k in order if k not in drop_keys]
-
-        with open(path, 'w') as f:
-            for key in order:
-                f.write(f'{key}={kv[key]}\n')
-
-        print('Rewrote .env:', len(order), 'keys. ENV=prod set; AWS keys removed.')
-        "
-        docker compose down
-        docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
-        docker compose up -d
-        sleep 10
+        echo "--- git HEAD ---"
+        git log --oneline -1
+        echo "--- .env key names present (values redacted) ---"
+        grep -o '^[A-Z_][A-Z0-9_]*=' .env | sed 's/=$//' | sort -u
+        echo "--- ENV / DISABLE_DOCS values (not secrets, just flags) ---"
+        grep '^ENV=' .env
+        grep '^DISABLE_DOCS=' .env || echo "DISABLE_DOCS not set in .env"
+        echo "--- App-level check (no rewriting) ---"
         docker compose exec -T paai_api uv run python -c "
         from main import app
         from config.settings import Settings
@@ -84,9 +61,26 @@ jobs:
         print('settings.aws_settings.ACCESS_KEY_ID:', s.aws_settings.ACCESS_KEY_ID)
         print('app.docs_url:', app.docs_url)
         " < /dev/null
+        echo "--- S3 round-trip, real process, no overrides ---"
+        docker compose exec -T paai_api uv run python -c "
+        from services.aws.actions import S3Actions
+        actions = S3Actions()
+        access_key = actions.session.get_credentials().access_key
+        print('credential type prefix:', access_key[:4])
+        test_key = '_final_secret_check.txt'
+        actions.upload_to_s3(test_key, __import__('io').BytesIO(b'final secret check'), 'text/plain')
+        body, _ = actions.download_from_s3(test_key)
+        print('round-trip SUCCEEDED, body =', body)
+        " < /dev/null
+        echo "--- Health check ---"
         docker compose exec -T paai_api uv run python -c "
         import urllib.request
         resp = urllib.request.urlopen('http://localhost:8000/api/v1/health/')
         print('health status:', resp.status, resp.read())
         " < /dev/null
         EOF
+
+    - name: Clean up the test object
+      run: |
+        aws s3api delete-object --bucket "prior-authorization-ai-backend-dev-upload" --key "_final_secret_check.txt"
+        echo "Test object deleted"
