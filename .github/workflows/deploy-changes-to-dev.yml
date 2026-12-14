@@ -13,6 +13,7 @@ env:
   # in the loop. Production deploys are handled separately, by hand,
   # via deploy-project.yml (infra) - there is deliberately no
   # push-triggered workflow that touches prod.
+  #
   ENVIRONMENT: dev
 jobs:
   code_quality:
@@ -77,7 +78,13 @@ jobs:
         git reset --hard origin/main
         git checkout main
         git pull
-        echo "${{ secrets.ENV }}" > .env
+        # DEV_ENV, not ENV - Dev now has its own Neon database branch,
+        # separate from Prod's. ENV is documented as "Production
+        # environment variables" and is what deploy-to-prod.yml uses;
+        # reusing it here was the same root cause as Dev and Prod
+        # sharing one database for months, since it pointed both
+        # environments at the identical connection string.
+        echo "${{ secrets.DEV_ENV }}" > .env
         docker compose down
         # docker compose down only recognizes containers it still
         # considers part of this project; one from an earlier
