@@ -1,21 +1,17 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Currently repurposed to
-# create an IAM role + instance profile for Prod's EC2 instance
-# (least-privilege: GetObject/PutObject on the one S3 bucket this app
-# actually uses), attach it, and verify instance-role-based S3 access
-# works from inside the running container BEFORE touching Prod's .env
-# at all. Does not flip ENV - that's a separate, final step once this
-# is verified working.
+# Throwaway, never-merged diagnostic branch. The IAM role, policy,
+# instance profile and EC2 association were already created and
+# attached to Prod's instance by an earlier run of this same
+# workflow. This run just verifies instance-role-based S3 access
+# actually works, using the app's real S3Actions class, before
+# touching Prod's .env at all.
 
 on:
   workflow_dispatch:
 
 env:
   ENVIRONMENT: prod
-  ROLE_NAME: prior-authorization-ai-backend-prod-s3-role
-  POLICY_NAME: prior-authorization-ai-backend-prod-s3-policy
-  PROFILE_NAME: prior-authorization-ai-backend-prod-s3-profile
   BUCKET_NAME: prior-authorization-ai-backend-dev-upload
 
 jobs:
@@ -39,94 +35,23 @@ jobs:
       run: |
         echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
 
-    - name: Get ec2 instance id
+    - name: Get ec2 instance IP
       run: |
-        INSTANCE_ID=$(aws ec2 describe-instances \
+        PUBLIC_IP=$(aws ec2 describe-instances \
           --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
-          --query "Reservations[0].Instances[0].InstanceId" \
+          --query "Reservations[0].Instances[0].PublicIpAddress" \
           --output text)
-        echo "INSTANCE_ID=$INSTANCE_ID" >> $GITHUB_ENV
-        echo "Instance: $INSTANCE_ID"
-
-    - name: Create least-privilege S3 policy
-      run: |
-        cat > /tmp/policy.json << 'POLICY'
-        {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Effect": "Allow",
-              "Action": ["s3:GetObject", "s3:PutObject"],
-              "Resource": "arn:aws:s3:::BUCKET_PLACEHOLDER/*"
-            }
-          ]
-        }
-        POLICY
-        sed -i "s/BUCKET_PLACEHOLDER/${{ env.BUCKET_NAME }}/" /tmp/policy.json
-        cat /tmp/policy.json
-
-        POLICY_ARN=$(aws iam create-policy \
-          --policy-name "${{ env.POLICY_NAME }}" \
-          --policy-document file:///tmp/policy.json \
-          --query "Policy.Arn" --output text)
-        echo "POLICY_ARN=$POLICY_ARN" >> $GITHUB_ENV
-        echo "Created policy: $POLICY_ARN"
-
-    - name: Create IAM role with EC2 trust policy
-      run: |
-        cat > /tmp/trust.json << 'TRUST'
-        {
-          "Version": "2012-10-17",
-          "Statement": [
-            {
-              "Effect": "Allow",
-              "Principal": {"Service": "ec2.amazonaws.com"},
-              "Action": "sts:AssumeRole"
-            }
-          ]
-        }
-        TRUST
-
-        aws iam create-role \
-          --role-name "${{ env.ROLE_NAME }}" \
-          --assume-role-policy-document file:///tmp/trust.json
-
-        aws iam attach-role-policy \
-          --role-name "${{ env.ROLE_NAME }}" \
-          --policy-arn "${{ env.POLICY_ARN }}"
-
-        echo "Role created and policy attached"
-
-    - name: Create instance profile and attach role
-      run: |
-        aws iam create-instance-profile --instance-profile-name "${{ env.PROFILE_NAME }}"
-        aws iam add-role-to-instance-profile \
-          --instance-profile-name "${{ env.PROFILE_NAME }}" \
-          --role-name "${{ env.ROLE_NAME }}"
-        echo "Waiting for instance profile propagation..."
-        sleep 15
-
-    - name: Associate instance profile with the Prod EC2 instance
-      run: |
-        aws ec2 associate-iam-instance-profile \
-          --instance-id "${{ env.INSTANCE_ID }}" \
-          --iam-instance-profile Name="${{ env.PROFILE_NAME }}"
-        echo "Waiting for the instance to pick up the new role via instance metadata..."
-        sleep 20
+        echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
     - name: Verify S3 access via the instance role (no explicit keys)
       run: |
-        PUBLIC_IP=$(aws ec2 describe-instances \
-          --instance-ids "${{ env.INSTANCE_ID }}" \
-          --query "Reservations[0].Instances[0].PublicIpAddress" \
-          --output text)
-
-        ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@$PUBLIC_IP << 'EOF'
+        ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- S3 access via the app's own AWSActions class, forced onto the 'prod' (IAM-role) branch ---"
-        docker compose exec -T -e ENV=prod paai_api uv run python -c "
-        from services.aws.actions import AWSActions
-        actions = AWSActions()
+        echo "--- S3 access via the app's own S3Actions class, forced onto the 'prod' (IAM-role) branch ---"
+        echo "--- Also blanking AWS_ACCESS_KEY_ID/SECRET for just this exec call - env_file: .env puts them in the container's OS env directly, which boto3's default chain checks BEFORE instance metadata, so leaving them set would silently keep using the long-term key even with ENV=prod ---"
+        docker compose exec -T -e ENV=prod -e AWS_ACCESS_KEY_ID= -e AWS_SECRET_ACCESS_KEY= paai_api uv run python -c "
+        from services.aws.actions import S3Actions
+        actions = S3Actions()
         access_key = actions.session.get_credentials().access_key
         # ASIA = temporary STS credentials (instance role) - AKIA would mean
         # it somehow still picked up a long-term IAM user key instead.
