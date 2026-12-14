@@ -1,12 +1,9 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. IAM role verified working
-# end to end in the previous run. This flips Prod's actual .env:
-# ENV=dev -> ENV=prod, and removes the long-term AWS_ACCESS_KEY_ID/
-# AWS_SECRET_ACCESS_KEY lines entirely (AWSSettings already documents
-# these as "optional in production" - they were just never actually
-# unset). Restarts containers, then verifies the real running process
-# (no exec-time overrides this time) picks up the instance role.
+# Throwaway, never-merged diagnostic branch. Final sanity check after
+# flipping Prod to ENV=prod + IAM role: confirm the API is actually
+# serving real HTTP traffic normally post-restart, not just that the
+# Python-level S3 round-trip worked.
 
 on:
   workflow_dispatch:
@@ -43,60 +40,18 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Flip ENV to prod and remove the long-term AWS keys, then restart
+    - name: Hit the health check endpoint from inside the container
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        python3 -c "
-        path = '.env'
-        drop_keys = {'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'}
-
-        kv = {}
-        order = []
-        with open(path) as f:
-            for line in f:
-                line = line.rstrip('\n')
-                if not line or line.lstrip().startswith('#') or '=' not in line:
-                    continue
-                key, _, value = line.partition('=')
-                key = key.strip()
-                if key not in kv:
-                    order.append(key)
-                kv[key] = value
-
-        kv['ENV'] = 'prod'
-        order = [k for k in order if k not in drop_keys]
-
-        with open(path, 'w') as f:
-            for key in order:
-                f.write(f'{key}={kv[key]}\n')
-
-        print('Rewrote .env:', len(order), 'unique keys. ENV=prod set, AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY removed.')
-        "
-        docker compose down
-        docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
-        docker compose up -d
-        sleep 10
-        echo '--- paai_api logs after restart ---'
-        docker compose logs paai_api --tail 30
-        echo '--- Confirm the REAL running process (no overrides) now uses the instance role ---'
+        docker compose ps
         docker compose exec -T paai_api uv run python -c "
-        from config.settings import Settings
-        from services.aws.actions import S3Actions
-        s = Settings.load()
-        print('settings.ENV:', repr(s.ENV))
-        print('settings.aws_settings.ACCESS_KEY_ID:', s.aws_settings.ACCESS_KEY_ID)
-        actions = S3Actions()
-        access_key = actions.session.get_credentials().access_key
-        print('credential type prefix:', access_key[:4], '(ASIA = instance role, as expected)')
-        test_key = '_iam_role_final_verification.txt'
-        actions.upload_to_s3(test_key, __import__('io').BytesIO(b'final check'), 'text/plain')
-        body, content_type = actions.download_from_s3(test_key)
-        print('round-trip via REAL running app process: SUCCEEDED, body =', body)
+        import urllib.request
+        for path in ['/api/v1/health/']:
+            try:
+                resp = urllib.request.urlopen('http://localhost:8000' + path)
+                print(path, '-> status:', resp.status, '| body:', resp.read())
+            except Exception as e:
+                print(path, '-> FAILED:', repr(e))
         " < /dev/null
         EOF
-
-    - name: Clean up the final test object
-      run: |
-        aws s3api delete-object --bucket "prior-authorization-ai-backend-dev-upload" --key "_iam_role_final_verification.txt"
-        echo "Test object deleted"
