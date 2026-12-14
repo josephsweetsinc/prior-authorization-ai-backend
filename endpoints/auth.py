@@ -94,7 +94,7 @@ async def login_user(
     description='Get new access and refresh tokens using a valid one.',
 )
 async def refresh_token(
-    refresh_request: Annotated[RefreshTokenRequestSchema, Depends()],
+    refresh_request: RefreshTokenRequestSchema,
     service: Annotated[AuthService, Depends(get_service(AuthService))],
 ) -> TokenSchemas:
     """Refresh access and refresh tokens using a valid refresh token.
@@ -121,7 +121,7 @@ async def refresh_token(
     description='Invalidate the provided refresh token to log out the user.',
 )
 async def logout_user(
-    refresh_request: Annotated[RefreshTokenRequestSchema, Depends()],
+    refresh_request: RefreshTokenRequestSchema,
     service: Annotated[AuthService, Depends(get_service(AuthService))],
 ) -> None:
     """Invalidate the provided refresh token, logging out the user.

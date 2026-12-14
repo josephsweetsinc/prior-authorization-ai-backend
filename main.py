@@ -13,9 +13,16 @@ logger = logging.getLogger(__name__)
 settings = Settings.load()
 configure_logging()
 
+# The OpenAPI schema and its docs UIs expose every route and schema in
+# an app that handles Medicare MBIs, DOBs and other PHI - fine for
+# dev/local, but not something to leave publicly browsable in prod.
+_docs_enabled = settings.ENV != 'prod'
+
 app = FastAPI(
     title=settings.API_TITLE,
-    openapi_url='/openapi.json',
+    openapi_url='/openapi.json' if _docs_enabled else None,
+    docs_url='/docs' if _docs_enabled else None,
+    redoc_url='/redoc' if _docs_enabled else None,
     root_path='/Prod',
 )
 

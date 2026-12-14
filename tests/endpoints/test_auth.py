@@ -1,6 +1,5 @@
 """Tests for authentication endpoints."""
 
-from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -8,7 +7,6 @@ from fastapi.testclient import TestClient
 
 from exceptions import (
     RefreshTokenException,
-    UserIsNotActiveException,
     WrongCredentialsException,
 )
 from main import app
@@ -148,7 +146,7 @@ class TestAuthEndpoints:
 
             response = client.post(
                 "/Prod/api/v1/auth/refresh",
-                params={"refresh_token": "valid_refresh_token"},
+                json={"refresh_token": "valid_refresh_token"},
             )
 
             assert response.status_code == 200
@@ -171,7 +169,7 @@ class TestAuthEndpoints:
         ):
             response = client.post(
                 "/Prod/api/v1/auth/refresh",
-                params={"refresh_token": "invalid_token"},
+                json={"refresh_token": "invalid_token"},
             )
 
             assert response.status_code == 403
@@ -188,9 +186,10 @@ class TestAuthEndpoints:
         ) as mock_logout:
             mock_logout.return_value = None
 
-            response = client.delete(
+            response = client.request(
+                "DELETE",
                 "/Prod/api/v1/auth/logout",
-                params={"refresh_token": "valid_refresh_token"},
+                json={"refresh_token": "valid_refresh_token"},
             )
 
             assert response.status_code == 204
