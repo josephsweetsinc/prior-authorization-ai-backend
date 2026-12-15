@@ -1,9 +1,10 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Re-checking Prod's health
-# after the TOKEN_SECRET_KEY rotation - the rotation itself succeeded
-# but the immediate health check hit the container before it finished
-# starting. Read-only, no .env changes.
+# Throwaway, never-merged diagnostic branch. Read-only check after the
+# latest ENV secret update (new OpenAI key, ENV=prod re-confirmed):
+# confirms ENV/DISABLE_DOCS/AWS-keys state, and that the new OpenAI
+# key actually authenticates (a cheap models.list() call, not a real
+# completion) - no rewriting of .env.
 
 on:
   workflow_dispatch:
@@ -40,14 +41,35 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Check container status and health
+    - name: Read-only check after the ENV secret update
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- Container status ---"
-        docker compose ps
-        echo "--- Recent paai_api logs ---"
-        docker compose logs paai_api --tail 40
+        echo "--- git HEAD ---"
+        git log --oneline -1
+        echo "--- ENV / DISABLE_DOCS / AWS key presence ---"
+        grep '^ENV=' .env
+        grep '^DISABLE_DOCS=' .env || echo "DISABLE_DOCS not set"
+        grep '^AWS_ACCESS_KEY_ID=' .env && echo "AWS_ACCESS_KEY_ID still present" || echo "AWS_ACCESS_KEY_ID absent (good)"
+        echo "--- App-level check ---"
+        docker compose exec -T paai_api uv run python -c "
+        from main import app
+        from config.settings import Settings
+        s = Settings.load()
+        print('settings.ENV:', repr(s.ENV))
+        print('settings.DISABLE_DOCS:', s.DISABLE_DOCS)
+        print('settings.aws_settings.ACCESS_KEY_ID:', s.aws_settings.ACCESS_KEY_ID)
+        print('app.docs_url:', app.docs_url)
+        " < /dev/null
+        echo "--- New OpenAI key sanity check (cheap models.list, not a real completion) ---"
+        docker compose exec -T paai_api uv run python -c "
+        from openai import OpenAI
+        from config.settings import Settings
+        s = Settings.load()
+        client = OpenAI(api_key=s.llm_settings.OPENAI_API_KEY)
+        models = client.models.list()
+        print('OpenAI key auth: SUCCEEDED, model count:', len(models.data))
+        " < /dev/null
         echo "--- Health check ---"
         docker compose exec -T paai_api uv run python -c "
         import urllib.request
