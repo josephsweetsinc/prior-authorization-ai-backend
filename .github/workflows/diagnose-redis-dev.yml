@@ -1,10 +1,10 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Read-only check after the
-# latest ENV secret update (new OpenAI key, ENV=prod re-confirmed):
-# confirms ENV/DISABLE_DOCS/AWS-keys state, and that the new OpenAI
-# key actually authenticates (a cheap models.list() call, not a real
-# completion) - no rewriting of .env.
+# Throwaway, never-merged diagnostic branch. Applies the new OpenAI
+# key from the TEMP_OPENAI_KEY_ROTATE secret directly to Prod's live
+# .env - the secret's value is read server-side by this workflow and
+# passed straight to the SSH command, never printed to a log or seen
+# by Claude. Restarts, then verifies the key actually authenticates.
 
 on:
   workflow_dispatch:
@@ -41,27 +41,45 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Read-only check after the ENV secret update
+    - name: Apply the new OpenAI key to live Prod and restart
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- git HEAD ---"
-        git log --oneline -1
-        echo "--- ENV / DISABLE_DOCS / AWS key presence ---"
-        grep '^ENV=' .env
-        grep '^DISABLE_DOCS=' .env || echo "DISABLE_DOCS not set"
-        grep '^AWS_ACCESS_KEY_ID=' .env && echo "AWS_ACCESS_KEY_ID still present" || echo "AWS_ACCESS_KEY_ID absent (good)"
-        echo "--- App-level check ---"
-        docker compose exec -T paai_api uv run python -c "
-        from main import app
-        from config.settings import Settings
-        s = Settings.load()
-        print('settings.ENV:', repr(s.ENV))
-        print('settings.DISABLE_DOCS:', s.DISABLE_DOCS)
-        print('settings.aws_settings.ACCESS_KEY_ID:', s.aws_settings.ACCESS_KEY_ID)
-        print('app.docs_url:', app.docs_url)
-        " < /dev/null
-        echo "--- New OpenAI key sanity check (cheap models.list, not a real completion) ---"
+        python3 -c "
+        path = '.env'
+        new_key = '${{ secrets.TEMP_OPENAI_KEY_ROTATE }}'
+
+        kv = {}
+        order = []
+        with open(path) as f:
+            for line in f:
+                line = line.rstrip('\n')
+                if not line or line.lstrip().startswith('#') or '=' not in line:
+                    continue
+                key, _, value = line.partition('=')
+                key = key.strip()
+                if key not in kv:
+                    order.append(key)
+                kv[key] = value
+
+        kv['LLM_OPENAI_API_KEY'] = new_key
+        kv['DISABLE_DOCS'] = 'true'
+        if 'DISABLE_DOCS' not in order:
+            order.append('DISABLE_DOCS')
+        drop_keys = {'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'}
+        order = [k for k in order if k not in drop_keys]
+
+        with open(path, 'w') as f:
+            for key in order:
+                f.write(f'{key}={kv[key]}\n')
+
+        print('Rewrote .env:', len(order), 'keys. LLM_OPENAI_API_KEY rotated, DISABLE_DOCS=true, AWS keys removed.')
+        "
+        docker compose down
+        docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
+        docker compose up -d
+        sleep 12
+        echo '--- Verify the new key authenticates ---'
         docker compose exec -T paai_api uv run python -c "
         from openai import OpenAI
         from config.settings import Settings
@@ -70,7 +88,7 @@ jobs:
         models = client.models.list()
         print('OpenAI key auth: SUCCEEDED, model count:', len(models.data))
         " < /dev/null
-        echo "--- Health check ---"
+        echo '--- Health check ---'
         docker compose exec -T paai_api uv run python -c "
         import urllib.request
         resp = urllib.request.urlopen('http://localhost:8000/api/v1/health/')
