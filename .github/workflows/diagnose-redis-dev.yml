@@ -1,20 +1,40 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Applies the new OpenAI
-# key from the TEMP_OPENAI_KEY_ROTATE secret directly to Prod's live
-# .env - the secret's value is read server-side by this workflow and
-# passed straight to the SSH command, never printed to a log or seen
-# by Claude. Restarts, then verifies the key actually authenticates.
+# Throwaway, never-merged diagnostic branch. Prints Prod's full,
+# currently-correct, live .env (ENV=prod, DISABLE_DOCS=true, new
+# OpenAI key, no long-term AWS keys, IAM role in use) so its content
+# can be copied wholesale into the ENV secret in one clean paste,
+# instead of continuing to hand-merge a growing list of changes.
+#
+# This run's log contains every secret in Prod's .env in plaintext.
+# View it only from GitHub's own Actions UI as the repo owner, copy it
+# straight into the ENV secret, and treat this run's log as sensitive
+# afterward (consider deleting the run's log once copied, if your plan
+# allows it).
 
 on:
   workflow_dispatch:
+    inputs:
+      confirm:
+        description: "Type 'PRINT PROD ENV' to print Prod's full .env (all secrets) to this run's log"
+        required: true
 
 env:
   ENVIRONMENT: prod
 
 jobs:
+  check-confirmation:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require explicit confirmation phrase
+        if: ${{ inputs.confirm != 'PRINT PROD ENV' }}
+        run: |
+          echo "::error::Aborted - the 'confirm' input must be exactly 'PRINT PROD ENV'."
+          exit 1
+
   diagnose-redis:
     runs-on: ubuntu-latest
+    needs: check-confirmation
 
     steps:
     - name: Configure AWS credentials
@@ -41,57 +61,11 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Apply the new OpenAI key to live Prod and restart
+    - name: Print Prod's full, correct .env (copy this into the ENV secret)
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        python3 -c "
-        path = '.env'
-        new_key = '${{ secrets.TEMP_OPENAI_KEY_ROTATE }}'
-
-        kv = {}
-        order = []
-        with open(path) as f:
-            for line in f:
-                line = line.rstrip('\n')
-                if not line or line.lstrip().startswith('#') or '=' not in line:
-                    continue
-                key, _, value = line.partition('=')
-                key = key.strip()
-                if key not in kv:
-                    order.append(key)
-                kv[key] = value
-
-        kv['LLM_OPENAI_API_KEY'] = new_key
-        kv['DISABLE_DOCS'] = 'true'
-        if 'DISABLE_DOCS' not in order:
-            order.append('DISABLE_DOCS')
-        drop_keys = {'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'}
-        order = [k for k in order if k not in drop_keys]
-
-        with open(path, 'w') as f:
-            for key in order:
-                f.write(f'{key}={kv[key]}\n')
-
-        print('Rewrote .env:', len(order), 'keys. LLM_OPENAI_API_KEY rotated, DISABLE_DOCS=true, AWS keys removed.')
-        "
-        docker compose down
-        docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
-        docker compose up -d
-        sleep 12
-        echo '--- Verify the new key authenticates ---'
-        docker compose exec -T paai_api uv run python -c "
-        from openai import OpenAI
-        from config.settings import Settings
-        s = Settings.load()
-        client = OpenAI(api_key=s.llm_settings.OPENAI_API_KEY)
-        models = client.models.list()
-        print('OpenAI key auth: SUCCEEDED, model count:', len(models.data))
-        " < /dev/null
-        echo '--- Health check ---'
-        docker compose exec -T paai_api uv run python -c "
-        import urllib.request
-        resp = urllib.request.urlopen('http://localhost:8000/api/v1/health/')
-        print('health status:', resp.status, resp.read())
-        " < /dev/null
+        echo "===== BEGIN .env - copy everything between the BEGIN/END markers ====="
+        cat .env
+        echo "===== END .env ====="
         EOF
