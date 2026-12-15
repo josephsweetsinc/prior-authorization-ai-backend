@@ -1,10 +1,12 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Checking whether the app's
-# old AWS_ACCESS_KEY_ID (now being retired in favor of the IAM role)
-# is the same credential as the deploy/admin AWS_ACCESS_KEY_ID these
-# workflows use - determines how urgent rotating it is. Only prints
-# access key IDs (not secrets) and metadata, never a secret value.
+# Throwaway, never-merged diagnostic branch. Confirms whether the
+# app's old AWS_ACCESS_KEY_ID (AKIAXJ47YN2KRJJSJSFF, being retired)
+# is the SAME key as the deploy-credential secrets.AWS_ACCESS_KEY_ID
+# these workflows use - without ever using the leaked key as actual
+# AWS credentials. GitHub Actions masks any log text that exactly
+# matches a configured secret's value, so if this ID prints as ***
+# instead of the literal string, that's a definitive match.
 
 on:
   workflow_dispatch:
@@ -14,18 +16,14 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - name: Configure AWS credentials
+    - name: Configure AWS credentials (loads secrets.AWS_ACCESS_KEY_ID into this job's mask list)
       uses: aws-actions/configure-aws-credentials@v4
       with:
         aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         aws-region: ${{ secrets.AWS_REGION }}
 
-    - name: Check who owns which access keys
+    - name: Check whether the old app key matches the deploy secret
       run: |
-        echo "--- Caller identity (the deploy credentials these workflows use) ---"
-        aws sts get-caller-identity
-
-        echo "--- Access keys belonging to that same IAM user ---"
-        CALLER_USER=$(aws sts get-caller-identity --query Arn --output text | sed 's#.*/##')
-        aws iam list-access-keys --user-name "$CALLER_USER" --output json
+        echo "If the line below shows *** instead of the literal access key ID, it's the same credential as secrets.AWS_ACCESS_KEY_ID:"
+        echo "AKIAXJ47YN2KRJJSJSFF"
