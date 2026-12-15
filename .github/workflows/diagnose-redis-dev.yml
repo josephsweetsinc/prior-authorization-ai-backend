@@ -1,20 +1,12 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Rotates TOKEN_SECRET_KEY
-# on live Prod (it was exposed in a chat transcript and needs
-# rotating) and prints the new value once to this run's log for
-# copying into the ENV secret. The new value is passed as a
-# dispatch-time input, never committed to this file.
-#
-# Rotating this invalidates all current login sessions (everyone gets
-# logged out and has to sign in again) - expected, not a bug.
+# Throwaway, never-merged diagnostic branch. Re-checking Prod's health
+# after the TOKEN_SECRET_KEY rotation - the rotation itself succeeded
+# but the immediate health check hit the container before it finished
+# starting. Read-only, no .env changes.
 
 on:
   workflow_dispatch:
-    inputs:
-      new_token_secret_key:
-        description: 'New TOKEN_SECRET_KEY value (dispatch-time input, never committed)'
-        required: true
 
 env:
   ENVIRONMENT: prod
@@ -48,48 +40,18 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Rotate TOKEN_SECRET_KEY on live Prod and restart
+    - name: Check container status and health
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        python3 -c "
-        path = '.env'
-        new_key = '${{ inputs.new_token_secret_key }}'
-
-        kv = {}
-        order = []
-        with open(path) as f:
-            for line in f:
-                line = line.rstrip('\n')
-                if not line or line.lstrip().startswith('#') or '=' not in line:
-                    continue
-                key, _, value = line.partition('=')
-                key = key.strip()
-                if key not in kv:
-                    order.append(key)
-                kv[key] = value
-
-        kv['TOKEN_SECRET_KEY'] = new_key
-
-        with open(path, 'w') as f:
-            for key in order:
-                f.write(f'{key}={kv[key]}\n')
-
-        print('Rewrote .env:', len(order), 'keys. TOKEN_SECRET_KEY rotated.')
-        "
-        docker compose down
-        docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
-        docker compose up -d
-        sleep 10
+        echo "--- Container status ---"
+        docker compose ps
+        echo "--- Recent paai_api logs ---"
+        docker compose logs paai_api --tail 40
+        echo "--- Health check ---"
         docker compose exec -T paai_api uv run python -c "
         import urllib.request
         resp = urllib.request.urlopen('http://localhost:8000/api/v1/health/')
         print('health status:', resp.status, resp.read())
         " < /dev/null
         EOF
-
-    - name: Print the new TOKEN_SECRET_KEY once, for copying into the ENV secret
-      run: |
-        echo "===== Copy this single line into the ENV secret, replacing the existing TOKEN_SECRET_KEY= line ====="
-        echo "TOKEN_SECRET_KEY=${{ inputs.new_token_secret_key }}"
-        echo "===== End ====="
