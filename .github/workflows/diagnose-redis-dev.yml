@@ -1,29 +1,95 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Confirms whether the
-# app's old AWS_ACCESS_KEY_ID (AKIAXJ47YN2KRJJSJSFF, being retired)
-# is the SAME key as the deploy-credential secrets.AWS_ACCESS_KEY_ID
-# these workflows use - without ever using the leaked key as actual
-# AWS credentials. GitHub Actions masks any log text that exactly
-# matches a configured secret's value, so if this ID prints as ***
-# instead of the literal string, that's a definitive match.
+# Throwaway, never-merged diagnostic branch. Rotates TOKEN_SECRET_KEY
+# on live Prod (it was exposed in a chat transcript and needs
+# rotating) and prints the new value once to this run's log for
+# copying into the ENV secret. The new value is passed as a
+# dispatch-time input, never committed to this file.
+#
+# Rotating this invalidates all current login sessions (everyone gets
+# logged out and has to sign in again) - expected, not a bug.
 
 on:
   workflow_dispatch:
+    inputs:
+      new_token_secret_key:
+        description: 'New TOKEN_SECRET_KEY value (dispatch-time input, never committed)'
+        required: true
+
+env:
+  ENVIRONMENT: prod
 
 jobs:
   diagnose-redis:
     runs-on: ubuntu-latest
 
     steps:
-    - name: Configure AWS credentials (loads secrets.AWS_ACCESS_KEY_ID into this job's mask list)
+    - name: Configure AWS credentials
       uses: aws-actions/configure-aws-credentials@v4
       with:
         aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         aws-region: ${{ secrets.AWS_REGION }}
 
-    - name: Check whether the old app key matches the deploy secret
+    - name: Get ssh key
       run: |
-        echo "If the line below shows *** instead of the literal access key ID, it's the same credential as secrets.AWS_ACCESS_KEY_ID:"
-        echo "AKIAXJ47YN2KRJJSJSFF"
+        echo "${{ secrets.SSH_KEY }}" > ../id_ed25519
+        chmod 600 ../id_ed25519
+
+    - name: Get repo name
+      run: |
+        echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
+
+    - name: Get ec2 instance IP
+      run: |
+        PUBLIC_IP=$(aws ec2 describe-instances \
+          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
+          --query "Reservations[0].Instances[0].PublicIpAddress" \
+          --output text)
+        echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
+
+    - name: Rotate TOKEN_SECRET_KEY on live Prod and restart
+      run: |
+        ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
+        cd ~/prior-authorization-ai-backend
+        python3 -c "
+        path = '.env'
+        new_key = '${{ inputs.new_token_secret_key }}'
+
+        kv = {}
+        order = []
+        with open(path) as f:
+            for line in f:
+                line = line.rstrip('\n')
+                if not line or line.lstrip().startswith('#') or '=' not in line:
+                    continue
+                key, _, value = line.partition('=')
+                key = key.strip()
+                if key not in kv:
+                    order.append(key)
+                kv[key] = value
+
+        kv['TOKEN_SECRET_KEY'] = new_key
+
+        with open(path, 'w') as f:
+            for key in order:
+                f.write(f'{key}={kv[key]}\n')
+
+        print('Rewrote .env:', len(order), 'keys. TOKEN_SECRET_KEY rotated.')
+        "
+        docker compose down
+        docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
+        docker compose up -d
+        sleep 10
+        docker compose exec -T paai_api uv run python -c "
+        import urllib.request
+        resp = urllib.request.urlopen('http://localhost:8000/api/v1/health/')
+        print('health status:', resp.status, resp.read())
+        " < /dev/null
+        EOF
+
+    - name: Print the new TOKEN_SECRET_KEY once, for copying into the ENV secret
+      run: |
+        echo "===== Copy this single line into the ENV secret, replacing the existing TOKEN_SECRET_KEY= line ====="
+        echo "TOKEN_SECRET_KEY=${{ inputs.new_token_secret_key }}"
+        echo "===== End ====="
