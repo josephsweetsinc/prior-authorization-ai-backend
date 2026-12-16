@@ -1,15 +1,13 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Health check alone
-# doesn't touch the DB or RingCentral - this verifies both actually
-# work after the DB_URL/RINGCENTRAL_JWT recovery: a real DB query and
-# a RingCentral token fetch.
+# Throwaway, never-merged diagnostic branch. Deactivates the old,
+# leaked AWS key (AKIAXJ47YN2KRJJSJSFF) - already fully retired from
+# Prod (IAM role in use instead), this is just account hygiene after
+# the exposure. Deactivating rather than deleting, so it's reversible
+# if anything unexpected still depends on it.
 
 on:
   workflow_dispatch:
-
-env:
-  ENVIRONMENT: prod
 
 jobs:
   diagnose-redis:
@@ -23,53 +21,22 @@ jobs:
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         aws-region: ${{ secrets.AWS_REGION }}
 
-    - name: Get ssh key
+    - name: Find which IAM user owns the leaked key
       run: |
-        echo "${{ secrets.SSH_KEY }}" > ../id_ed25519
-        chmod 600 ../id_ed25519
+        for u in $(aws iam list-users --query "Users[].UserName" --output text); do
+          FOUND=$(aws iam list-access-keys --user-name "$u" --query "AccessKeyMetadata[?AccessKeyId=='AKIAXJ47YN2KRJJSJSFF'].AccessKeyId" --output text)
+          if [ -n "$FOUND" ]; then
+            echo "OWNER_USER=$u" >> $GITHUB_ENV
+            echo "Found on user: $u"
+          fi
+        done
 
-    - name: Get repo name
+    - name: Deactivate the leaked key
       run: |
-        echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
-
-    - name: Get ec2 instance IP
-      run: |
-        PUBLIC_IP=$(aws ec2 describe-instances \
-          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
-          --query "Reservations[0].Instances[0].PublicIpAddress" \
-          --output text)
-        echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
-
-    - name: Verify DB and RingCentral actually work
-      run: |
-        ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
-        cd ~/prior-authorization-ai-backend
-        echo "--- Real DB query ---"
-        docker compose exec -T paai_api uv run python -c "
-        import asyncio
-        from config.database import async_session_maker
-        from sqlalchemy import text
-
-        async def main():
-            async with async_session_maker() as session:
-                result = await session.execute(text('SELECT count(*) FROM incoming_faxes'))
-                print('DB query SUCCEEDED, incoming_faxes count:', result.scalar())
-
-        asyncio.run(main())
-        " < /dev/null
-        echo "--- RingCentral token fetch ---"
-        docker compose exec -T paai_api uv run python -c "
-        import asyncio
-        from services.fax.ringcentral_client import RingCentralClient
-
-        async def main():
-            client = RingCentralClient()
-            try:
-                token = await client._get_access_token()
-                print('RingCentral auth SUCCEEDED, token length:', len(token))
-            finally:
-                await client.aclose()
-
-        asyncio.run(main())
-        " < /dev/null
-        EOF
+        if [ -z "${{ env.OWNER_USER }}" ]; then
+          echo "::error::Could not find which user owns this key - not deactivating anything."
+          exit 1
+        fi
+        aws iam update-access-key --user-name "${{ env.OWNER_USER }}" --access-key-id AKIAXJ47YN2KRJJSJSFF --status Inactive
+        echo "Deactivated. Current status:"
+        aws iam list-access-keys --user-name "${{ env.OWNER_USER }}" --query "AccessKeyMetadata[?AccessKeyId=='AKIAXJ47YN2KRJJSJSFF']" --output json
