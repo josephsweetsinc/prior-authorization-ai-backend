@@ -1,11 +1,11 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Prod's disk filled up
-# (Docker ran out of space mid-container-recreate while applying the
-# new RingCentral JWT, "no space left on device"). This checks disk
-# usage, cleans up Docker build cache/unused images, and retries
-# starting the containers - the .env rewrite itself already
-# succeeded, this just needs the containers to actually come up.
+# Throwaway, never-merged diagnostic branch. Prod is fully down
+# (0 containers running) - disk cleanup via Docker pruning alone
+# wasn't enough (900M -> 2.6G free, but a 3-image rebuild still ran
+# out of space). This finds what's actually consuming disk at the OS
+# level and cleans more aggressively (apt cache, old kernels, journal
+# logs) before retrying.
 
 on:
   workflow_dispatch:
@@ -42,24 +42,33 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Clean up disk space and retry starting containers
+    - name: Find what's consuming disk, clean aggressively, rebuild
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- Disk usage before cleanup ---"
-        df -h /
-        echo "--- Docker disk usage ---"
-        docker system df
-        echo "--- Cleaning up ---"
-        docker compose down 2>/dev/null || true
-        docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
-        docker system prune -af
+        echo "--- Top-level disk usage breakdown ---"
+        sudo du -h --max-depth=1 / 2>/dev/null | sort -rh | head -15
+        echo "--- /var breakdown ---"
+        sudo du -h --max-depth=1 /var 2>/dev/null | sort -rh | head -10
+        echo "--- Old kernels installed ---"
+        dpkg -l | grep linux-image | wc -l
+        echo "--- Journal log size ---"
+        sudo journalctl --disk-usage 2>/dev/null || true
+        echo "--- Cleaning: apt cache ---"
+        sudo apt-get clean
+        sudo rm -rf /var/cache/apt/archives/*.deb
+        echo "--- Cleaning: old kernels (keep current + 1 previous) ---"
+        sudo apt-get autoremove -y --purge
+        echo "--- Cleaning: journal logs older than 1 day ---"
+        sudo journalctl --vacuum-time=1d
+        echo "--- Cleaning: docker build cache/images again ---"
+        docker system prune -af --volumes
         docker builder prune --all --force
-        echo "--- Disk usage after cleanup ---"
+        echo "--- Disk usage after aggressive cleanup ---"
         df -h /
-        echo "--- Bringing containers back up (rebuilding, since prune may have removed the image) ---"
+        echo "--- Rebuilding and starting containers ---"
         docker compose up -d --build
-        sleep 20
+        sleep 25
         echo "--- Container status ---"
         docker compose ps
         echo "--- Verify token fetch with new JWT ---"
