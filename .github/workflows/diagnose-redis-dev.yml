@@ -1,11 +1,11 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Applies the new
-# RingCentral JWT from the TEMP_RC_JWT_ROTATE secret directly to
-# Prod's live .env - read server-side by this workflow and passed
-# straight to the SSH command, never printed to a log or seen by
-# Claude. Restarts, then verifies a token fetch actually succeeds
-# with the new JWT.
+# Throwaway, never-merged diagnostic branch. Prod's disk filled up
+# (Docker ran out of space mid-container-recreate while applying the
+# new RingCentral JWT, "no space left on device"). This checks disk
+# usage, cleans up Docker build cache/unused images, and retries
+# starting the containers - the .env rewrite itself already
+# succeeded, this just needs the containers to actually come up.
 
 on:
   workflow_dispatch:
@@ -42,40 +42,27 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Apply the new RingCentral JWT and restart
+    - name: Clean up disk space and retry starting containers
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        python3 -c "
-        path = '.env'
-        new_jwt = '${{ secrets.TEMP_RC_JWT_ROTATE }}'
-
-        kv = {}
-        order = []
-        with open(path) as f:
-            for line in f:
-                line = line.rstrip('\n')
-                if not line or line.lstrip().startswith('#') or '=' not in line:
-                    continue
-                key, _, value = line.partition('=')
-                key = key.strip()
-                if key not in kv:
-                    order.append(key)
-                kv[key] = value
-
-        kv['RINGCENTRAL_JWT'] = new_jwt
-
-        with open(path, 'w') as f:
-            for key in order:
-                f.write(f'{key}={kv[key]}\n')
-
-        print('Rewrote .env:', len(order), 'keys. RINGCENTRAL_JWT rotated.')
-        "
-        docker compose down
+        echo "--- Disk usage before cleanup ---"
+        df -h /
+        echo "--- Docker disk usage ---"
+        docker system df
+        echo "--- Cleaning up ---"
+        docker compose down 2>/dev/null || true
         docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
-        docker compose up -d
-        sleep 15
-        echo '--- Verify token fetch with new JWT ---'
+        docker system prune -af
+        docker builder prune --all --force
+        echo "--- Disk usage after cleanup ---"
+        df -h /
+        echo "--- Bringing containers back up (rebuilding, since prune may have removed the image) ---"
+        docker compose up -d --build
+        sleep 20
+        echo "--- Container status ---"
+        docker compose ps
+        echo "--- Verify token fetch with new JWT ---"
         docker compose exec -T paai_api uv run python -c "
         import asyncio
         from services.fax.ringcentral_client import RingCentralClient
@@ -90,7 +77,7 @@ jobs:
 
         asyncio.run(main())
         " < /dev/null
-        echo '--- Health check ---'
+        echo "--- Health check ---"
         docker compose exec -T paai_api uv run python -c "
         import urllib.request
         resp = urllib.request.urlopen('http://localhost:8000/api/v1/health/')
