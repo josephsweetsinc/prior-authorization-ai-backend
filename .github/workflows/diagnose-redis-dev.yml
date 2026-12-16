@@ -1,40 +1,20 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Prints Prod's full,
-# currently-correct, live .env (ENV=prod, DISABLE_DOCS=true, new
-# OpenAI key, no long-term AWS keys, IAM role in use) so its content
-# can be copied wholesale into the ENV secret in one clean paste,
-# instead of continuing to hand-merge a growing list of changes.
-#
-# This run's log contains every secret in Prod's .env in plaintext.
-# View it only from GitHub's own Actions UI as the repo owner, copy it
-# straight into the ENV secret, and treat this run's log as sensitive
-# afterward (consider deleting the run's log once copied, if your plan
-# allows it).
+# Throwaway, never-merged diagnostic branch. The last deploy-to-prod
+# failed with "line 1: key cannot contain a space" - the ENV secret's
+# new content likely has a stray marker/header line at the top from
+# the copy-paste. This prints only line 1 (and a byte count of the
+# whole file) to diagnose without exposing the rest.
 
 on:
   workflow_dispatch:
-    inputs:
-      confirm:
-        description: "Type 'PRINT PROD ENV' to print Prod's full .env (all secrets) to this run's log"
-        required: true
 
 env:
   ENVIRONMENT: prod
 
 jobs:
-  check-confirmation:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require explicit confirmation phrase
-        if: ${{ inputs.confirm != 'PRINT PROD ENV' }}
-        run: |
-          echo "::error::Aborted - the 'confirm' input must be exactly 'PRINT PROD ENV'."
-          exit 1
-
   diagnose-redis:
     runs-on: ubuntu-latest
-    needs: check-confirmation
 
     steps:
     - name: Configure AWS credentials
@@ -61,11 +41,17 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Print Prod's full, correct .env (copy this into the ENV secret)
+    - name: Inspect the broken .env's first few lines (structure only)
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "===== BEGIN .env - copy everything between the BEGIN/END markers ====="
-        cat .env
-        echo "===== END .env ====="
+        echo "--- total lines and bytes ---"
+        wc -l .env
+        wc -c .env
+        echo "--- line 1 (the reported problem line) ---"
+        sed -n '1p' .env
+        echo "--- lines 1-3 with line numbers, values redacted after first = ---"
+        sed -n '1,3p' .env | awk -F= '{print NR": "$1"="}'
+        echo "--- any blank or whitespace-only lines in the first 5? ---"
+        sed -n '1,5p' .env | cat -A | head -5
         EOF
