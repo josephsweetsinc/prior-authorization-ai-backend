@@ -1,19 +1,12 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Strips the two stray
-# empty-key garbage lines from .env and restores DB_URL and
-# RINGCENTRAL_JWT, passed as dispatch-time inputs (never committed to
-# this file), then restarts and verifies.
+# Throwaway, never-merged diagnostic branch. Health check alone
+# doesn't touch the DB or RingCentral - this verifies both actually
+# work after the DB_URL/RINGCENTRAL_JWT recovery: a real DB query and
+# a RingCentral token fetch.
 
 on:
   workflow_dispatch:
-    inputs:
-      db_url:
-        description: 'Correct DB_URL (dispatch-time input, never committed)'
-        required: true
-      ringcentral_jwt:
-        description: 'Correct RINGCENTRAL_JWT (dispatch-time input, never committed)'
-        required: true
 
 env:
   ENVIRONMENT: prod
@@ -47,63 +40,36 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Fix .env and restart
+    - name: Verify DB and RingCentral actually work
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        python3 -c "
-        import re
-        path = '.env'
-        valid_key = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*\$')
-
-        kv = {}
-        order = []
-        dropped = []
-        with open(path) as f:
-            for line in f:
-                line = line.rstrip('\n')
-                if not line or line.lstrip().startswith('#') or '=' not in line:
-                    continue
-                key, _, value = line.partition('=')
-                key = key.strip()
-                if not valid_key.match(key):
-                    dropped.append((key[:30], len(value)))
-                    continue
-                if key not in kv:
-                    order.append(key)
-                kv[key] = value
-
-        kv['DB_URL'] = '${{ inputs.db_url }}'
-        kv['RINGCENTRAL_JWT'] = '${{ inputs.ringcentral_jwt }}'
-
-        with open(path, 'w') as f:
-            for key in order:
-                f.write(f'{key}={kv[key]}\n')
-
-        print('Rewrote .env:', len(order), 'keys kept.')
-        print('Dropped', len(dropped), 'garbage line(s):', dropped)
-        print('DB_URL and RINGCENTRAL_JWT restored.')
-        "
-        docker compose down
-        docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
-        docker compose up -d
-        sleep 15
-        echo '--- paai_api logs ---'
-        docker compose logs paai_api --tail 30
-        echo '--- App-level check ---'
+        echo "--- Real DB query ---"
         docker compose exec -T paai_api uv run python -c "
-        from main import app
-        from config.settings import Settings
-        s = Settings.load()
-        print('settings.ENV:', repr(s.ENV))
-        print('settings.DISABLE_DOCS:', s.DISABLE_DOCS)
-        print('settings.aws_settings.ACCESS_KEY_ID:', s.aws_settings.ACCESS_KEY_ID)
-        print('app.docs_url:', app.docs_url)
+        import asyncio
+        from config.database import async_session_maker
+        from sqlalchemy import text
+
+        async def main():
+            async with async_session_maker() as session:
+                result = await session.execute(text('SELECT count(*) FROM incoming_faxes'))
+                print('DB query SUCCEEDED, incoming_faxes count:', result.scalar())
+
+        asyncio.run(main())
         " < /dev/null
-        echo '--- Health check ---'
+        echo "--- RingCentral token fetch ---"
         docker compose exec -T paai_api uv run python -c "
-        import urllib.request
-        resp = urllib.request.urlopen('http://localhost:8000/api/v1/health/')
-        print('health status:', resp.status, resp.read())
+        import asyncio
+        from services.fax.ringcentral_client import RingCentralClient
+
+        async def main():
+            client = RingCentralClient()
+            try:
+                token = await client._get_access_token()
+                print('RingCentral auth SUCCEEDED, token length:', len(token))
+            finally:
+                await client.aclose()
+
+        asyncio.run(main())
         " < /dev/null
         EOF
