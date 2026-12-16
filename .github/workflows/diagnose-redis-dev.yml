@@ -1,20 +1,19 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. .env has multiple
-# corrupted/truncated lines from repeated bad copy-pastes: two stray
-# empty-key garbage lines, a truncated DB_URL, and a truncated
-# RINGCENTRAL_JWT. Recovers DB_URL and RINGCENTRAL_JWT from an
-# earlier workflow run's own log (run 49678570019, job
-# 153021489513 - printed Prod's correct .env before any of this broke)
-# via the GitHub API using the runner's own token, strips the garbage
-# lines, and restarts - entirely server-side, values never echoed
-# anywhere or seen by Claude.
+# Throwaway, never-merged diagnostic branch. Strips the two stray
+# empty-key garbage lines from .env and restores DB_URL and
+# RINGCENTRAL_JWT, passed as dispatch-time inputs (never committed to
+# this file), then restarts and verifies.
 
 on:
   workflow_dispatch:
-
-permissions:
-  actions: read
+    inputs:
+      db_url:
+        description: 'Correct DB_URL (dispatch-time input, never committed)'
+        required: true
+      ringcentral_jwt:
+        description: 'Correct RINGCENTRAL_JWT (dispatch-time input, never committed)'
+        required: true
 
 env:
   ENVIRONMENT: prod
@@ -48,38 +47,14 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Extract the known-good DB_URL and RINGCENTRAL_JWT lines (never printed)
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    - name: Fix .env and restart
       run: |
-        gh api repos/${{ github.repository }}/actions/jobs/153021489513/logs --allow-escape-sequences > /tmp/good_env_log.txt
-        awk '/===== BEGIN .env =====/{flag=1; next} /===== END .env =====/{flag=0} flag' /tmp/good_env_log.txt \
-          | sed -E 's/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z//' \
-          > /tmp/good_env_body.txt
-        grep '^DB_URL=' /tmp/good_env_body.txt > /tmp/good_lines.txt
-        grep '^RINGCENTRAL_JWT=' /tmp/good_env_body.txt >> /tmp/good_lines.txt
-        echo "Recovered line count (should be 2):"
-        wc -l < /tmp/good_lines.txt
-        rm -f /tmp/good_env_log.txt /tmp/good_env_body.txt
-
-    - name: Apply the recovered values, strip garbage lines, and restart
-      run: |
-        scp -o StrictHostKeyChecking=no -i ../id_ed25519 /tmp/good_lines.txt ubuntu@${{ env.PUBLIC_IP }}:/tmp/good_lines.txt
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
         python3 -c "
         import re
         path = '.env'
         valid_key = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*\$')
-
-        good = {}
-        with open('/tmp/good_lines.txt') as f:
-            for line in f:
-                line = line.rstrip('\n')
-                if not line or '=' not in line:
-                    continue
-                k, _, v = line.partition('=')
-                good[k] = v
 
         kv = {}
         order = []
@@ -98,10 +73,8 @@ jobs:
                     order.append(key)
                 kv[key] = value
 
-        for k, v in good.items():
-            if k not in order:
-                order.append(k)
-            kv[k] = v
+        kv['DB_URL'] = '${{ inputs.db_url }}'
+        kv['RINGCENTRAL_JWT'] = '${{ inputs.ringcentral_jwt }}'
 
         with open(path, 'w') as f:
             for key in order:
@@ -109,9 +82,8 @@ jobs:
 
         print('Rewrote .env:', len(order), 'keys kept.')
         print('Dropped', len(dropped), 'garbage line(s):', dropped)
-        print('Restored from known-good log:', list(good.keys()))
+        print('DB_URL and RINGCENTRAL_JWT restored.')
         "
-        rm -f /tmp/good_lines.txt
         docker compose down
         docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
         docker compose up -d
@@ -135,4 +107,3 @@ jobs:
         print('health status:', resp.status, resp.read())
         " < /dev/null
         EOF
-        rm -f /tmp/good_lines.txt
