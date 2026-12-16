@@ -1,10 +1,11 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. The last deploy-to-prod
-# failed with "line 1: key cannot contain a space" - the ENV secret's
-# new content likely has a stray marker/header line at the top from
-# the copy-paste. This prints only line 1 (and a byte count of the
-# whole file) to diagnose without exposing the rest.
+# Throwaway, never-merged diagnostic branch. The ENV secret's latest
+# paste picked up a stray leading line (SSH connection banner text
+# from just above the BEGIN marker in the previous "print .env" run's
+# log), which broke docker compose ("key cannot contain a space").
+# This strips any line that isn't a valid KEY=value (no spaces before
+# the first '=') and restarts, to restore Prod immediately.
 
 on:
   workflow_dispatch:
@@ -41,17 +42,55 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Inspect the broken .env's first few lines (structure only)
+    - name: Strip invalid lines from .env and restart
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- total lines and bytes ---"
-        wc -l .env
-        wc -c .env
-        echo "--- line 1 (the reported problem line) ---"
-        sed -n '1p' .env
-        echo "--- lines 1-3 with line numbers, values redacted after first = ---"
-        sed -n '1,3p' .env | awk -F= '{print NR": "$1"="}'
-        echo "--- any blank or whitespace-only lines in the first 5? ---"
-        sed -n '1,5p' .env | cat -A | head -5
+        python3 -c "
+        import re
+        path = '.env'
+        valid_key = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*\$')
+
+        kv = {}
+        order = []
+        dropped = []
+        with open(path) as f:
+            for line in f:
+                line = line.rstrip('\n')
+                if not line or line.lstrip().startswith('#') or '=' not in line:
+                    continue
+                key, _, value = line.partition('=')
+                key = key.strip()
+                if not valid_key.match(key):
+                    dropped.append(key[:40])
+                    continue
+                if key not in kv:
+                    order.append(key)
+                kv[key] = value
+
+        with open(path, 'w') as f:
+            for key in order:
+                f.write(f'{key}={kv[key]}\n')
+
+        print('Rewrote .env:', len(order), 'valid keys kept.')
+        print('Dropped', len(dropped), 'invalid line(s), key prefix(es):', dropped)
+        "
+        docker compose down
+        docker rm -f paai_redis local_paai_api paai_celery_worker paai_celery_beat 2>/dev/null || true
+        docker compose up -d
+        sleep 12
+        docker compose exec -T paai_api uv run python -c "
+        from main import app
+        from config.settings import Settings
+        s = Settings.load()
+        print('settings.ENV:', repr(s.ENV))
+        print('settings.DISABLE_DOCS:', s.DISABLE_DOCS)
+        print('settings.aws_settings.ACCESS_KEY_ID:', s.aws_settings.ACCESS_KEY_ID)
+        print('app.docs_url:', app.docs_url)
+        " < /dev/null
+        docker compose exec -T paai_api uv run python -c "
+        import urllib.request
+        resp = urllib.request.urlopen('http://localhost:8000/api/v1/health/')
+        print('health status:', resp.status, resp.read())
+        " < /dev/null
         EOF
