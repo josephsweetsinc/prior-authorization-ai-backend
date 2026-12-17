@@ -509,7 +509,12 @@ class FaxService(BaseService):
         limit: int = 20,
         status: FaxStatus | None = None,
     ) -> IncomingFaxListResponseSchema:
-        """List faxes with pagination, optionally filtered by status.
+        """List inbound faxes (the Fax Inbox) with pagination, optionally
+        filtered by status.
+
+        Outbound faxes (sent via send_outbound_fax) are excluded - this
+        is the inbox of received faxes awaiting review/matching, not a
+        log of everything this account has ever faxed.
 
         Args:
             page: 1-based page number.
@@ -522,7 +527,10 @@ class FaxService(BaseService):
         """
         offset = max(0, page - 1) * limit
         faxes, total = await self._fax_dao.get_all(
-            offset=offset, limit=limit, status=status
+            offset=offset,
+            limit=limit,
+            status=status,
+            direction=FaxDirection.INBOUND,
         )
         items = [
             IncomingFaxResponseSchema.model_validate(fax).model_copy(

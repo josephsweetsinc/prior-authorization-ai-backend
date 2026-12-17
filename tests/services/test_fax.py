@@ -574,6 +574,31 @@ class TestFaxService:
         assert result.total_pages == 2
 
     @pytest.mark.asyncio
+    async def test_list_faxes_excludes_outbound(
+        self, service, mock_ringcentral_client
+    ):
+        """Test that list_faxes (the Fax Inbox) never includes faxes this
+        account sent, only ones it received.
+        """  # noqa: D205
+        inbound = await service.process_inbound_message('rc-list-inbound')
+        mock_ringcentral_client.send_fax = AsyncMock(
+            return_value={
+                'id': 'rc-list-outbound',
+                'messageStatus': 'Sent',
+                'faxPageCount': 1,
+            }
+        )
+        await service.send_outbound_fax(
+            to_number='+15559990000',
+            attachments=[('doc.pdf', b'%PDF-fake', 'application/pdf')],
+        )
+
+        result = await service.list_faxes(page=1, limit=20)
+
+        assert result.total == 1
+        assert [item.id for item in result.items] == [inbound.id]
+
+    @pytest.mark.asyncio
     async def test_list_faxes_includes_download_url(
         self, service, mock_s3_actions
     ):
