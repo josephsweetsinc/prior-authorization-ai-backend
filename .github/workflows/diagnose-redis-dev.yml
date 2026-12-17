@@ -1,15 +1,16 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Fixing a real, longstanding
-# Prod misconfiguration found via actual traffic logs: AWS_BUCKET_NAME
-# on Prod was set to "prior-authorization-ai-backend-dev-upload" (the
-# Dev bucket) instead of the real Prod bucket,
-# "prior-authorization-ai-backend-prod-upload" (confirmed via `aws
-# s3api list-buckets`). This caused AccessDenied/403 errors reading
-# back previously uploaded files (presigned URLs, AI verification
-# checks) since Prod's IAM role isn't permissioned for the Dev bucket.
-# Fixes .env, restarts, and verifies with a real S3 round-trip against
-# the correct bucket.
+# Throwaway, never-merged diagnostic branch. URGENT REVERT: switching
+# AWS_BUCKET_NAME to the correct prod bucket
+# (prior-authorization-ai-backend-prod-upload) broke new uploads
+# entirely - Prod's IAM role (prior-authorization-ai-backend-prod-s3-
+# role) is not authorized for s3:PutObject on that bucket at all. The
+# role's actual permissions only cover the Dev bucket. Reverting
+# AWS_BUCKET_NAME back to prior-authorization-ai-backend-dev-upload to
+# restore the ability to upload (the prior state - broken only for
+# *reading back* previously uploaded files, which is the lesser
+# problem) until the IAM policy itself can be fixed properly, which
+# needs explicit sign-off since it's a broader permissions change.
 
 on:
   workflow_dispatch:
@@ -46,9 +47,10 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Fix AWS_BUCKET_NAME on Prod .env, restart, verify
+    - name: Revert AWS_BUCKET_NAME, restart, verify uploads work again
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
+        set -e
         cd ~/prior-authorization-ai-backend
         python3 - << 'PYEOF'
         import re
@@ -68,33 +70,29 @@ jobs:
                     order.append(key)
                 kv[key] = value
 
-        print('old AWS_BUCKET_NAME value:', repr(kv.get('AWS_BUCKET_NAME')))
-        kv['AWS_BUCKET_NAME'] = 'prior-authorization-ai-backend-prod-upload'
+        print('AWS_BUCKET_NAME before revert:', repr(kv.get('AWS_BUCKET_NAME')))
+        kv['AWS_BUCKET_NAME'] = 'prior-authorization-ai-backend-dev-upload'
 
         with open('.env', 'w') as f:
             for key in order:
                 f.write(f'{key}={kv[key]}\n')
 
-        print('AWS_BUCKET_NAME fixed to:', kv['AWS_BUCKET_NAME'])
+        print('AWS_BUCKET_NAME reverted to:', kv['AWS_BUCKET_NAME'])
         PYEOF
-        echo "--- Restarting containers to pick up new .env ---"
+        echo "--- Restarting containers ---"
         docker compose up -d
         sleep 15
         docker compose ps
-        echo "--- Verify with a real S3 round-trip against the correct bucket ---"
+        echo "--- Verify uploads work again (this is the thing that must pass) ---"
         docker compose exec -T paai_api uv run python -c "
         import io
         from services.aws.actions import S3Actions, generate_storage_key
 
         s3 = S3Actions()
         print('bucket in use:', s3.aws_bucket_name)
-        key = generate_storage_key(prefix='diagnostics/bucket-fix-check', file_extension='.txt')
-        s3.upload_to_s3(key, io.BytesIO(b'bucket fix check'), content_type='text/plain')
+        key = generate_storage_key(prefix='diagnostics/revert-check', file_extension='.txt')
+        s3.upload_to_s3(key, io.BytesIO(b'revert check'), content_type='text/plain')
         print('UPLOAD SUCCEEDED, key:', key)
-        obj = s3.s3_client.get_object(Bucket=s3.aws_bucket_name, Key=key)
-        print('GET OBJECT SUCCEEDED, body:', obj['Body'].read())
-        url = s3.get_presigned_url(key=key)
-        print('presigned url length:', len(url))
         " < /dev/null
         echo "--- Health check ---"
         docker compose exec -T paai_api uv run python -c "
