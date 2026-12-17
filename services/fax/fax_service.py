@@ -522,7 +522,16 @@ class FaxService(BaseService):
             offset=offset, limit=limit, status=status
         )
         items = [
-            IncomingFaxResponseSchema.model_validate(fax) for fax in faxes
+            IncomingFaxResponseSchema.model_validate(fax).model_copy(
+                update={
+                    'download_url': (
+                        self._s3_actions.get_presigned_url(key=fax.s3_key)
+                        if fax.s3_key
+                        else None
+                    )
+                }
+            )
+            for fax in faxes
         ]
         total_pages = max(1, (total + limit - 1) // limit)
         return IncomingFaxListResponseSchema(
