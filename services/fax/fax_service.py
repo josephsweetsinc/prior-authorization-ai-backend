@@ -13,7 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.service import BaseService
-from dao import IncomingFaxDAO
+from dao import IncomingFaxDAO, RequestFileDAO
 from exceptions import FaxNotFoundException
 from models.incoming_fax import FaxDirection, FaxStatus, IncomingFax
 from schemas.fax import (
@@ -129,6 +129,7 @@ class FaxService(BaseService):
         db_session: AsyncSession,
         *,
         fax_dao: IncomingFaxDAO | None = None,
+        file_dao: RequestFileDAO | None = None,
         s3_actions: S3Actions | None = None,
         ringcentral_client: RingCentralClient | None = None,
     ) -> None:
@@ -137,12 +138,14 @@ class FaxService(BaseService):
         Args:
             db_session: Database session.
             fax_dao: Optional IncomingFaxDAO instance.
+            file_dao: Optional RequestFileDAO instance.
             s3_actions: Optional S3Actions instance.
             ringcentral_client: Optional RingCentralClient instance.
 
         """
         super().__init__(db_session)
         self._fax_dao = fax_dao or IncomingFaxDAO(db_session)
+        self._file_dao = file_dao or RequestFileDAO(db_session)
         self._s3_actions = s3_actions or S3Actions()
         self._ringcentral_client = (
             ringcentral_client or _get_shared_ringcentral_client()
@@ -603,6 +606,15 @@ class FaxService(BaseService):
     ) -> IncomingFaxResponseSchema:
         """Link a fax to an ambulance request, manually or automatically.
 
+        A manual link (matched_by_user_id given) also registers the
+        fax's own document as a RequestFile, so the submission gate's
+        document check (which only looks at RequestFile rows, not at
+        IncomingFax) can find it instead of requiring someone to
+        re-upload the same fax by hand. The automatic/AI-drafted path
+        (matched_by_user_id=None) skips this - its caller already
+        creates the RequestFile itself, using the request's owning
+        user rather than this fax's matcher as the uploader.
+
         Args:
             fax_id: ID of the fax to link.
             request_id: ID of the ambulance request to link to.
@@ -624,5 +636,27 @@ class FaxService(BaseService):
         )
         if not fax:
             raise FaxNotFoundException
+
+        if matched_by_user_id is not None and fax.s3_key:
+            existing_files = await self._file_dao.get_by_request_id(
+                request_id
+            )
+            already_attached = any(
+                existing.s3_key == fax.s3_key for existing in existing_files
+            )
+            if not already_attached:
+                extension = (
+                    '.pdf' if fax.content_type == 'application/pdf'
+                    else '.tiff'
+                )
+                await self._file_dao.create(
+                    request_id=request_id,
+                    uploaded_by_user_id=matched_by_user_id,
+                    filename=f'fax-{fax_id}{extension}',
+                    s3_key=fax.s3_key,
+                    file_size=fax.file_size or 0,
+                    content_type=fax.content_type or 'application/pdf',
+                )
+
         await self._session.commit()
         return IncomingFaxResponseSchema.model_validate(fax)
