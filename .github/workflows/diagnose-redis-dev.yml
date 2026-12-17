@@ -1,13 +1,12 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Read-only sanity sweep
-# after finding AWS_REGION corrupted to the literal "***" (picked up
-# from a masked GitHub Actions log during an earlier .env
-# reconstruction). Checks every .env value's length and flags any that
-# look like they could be a masked placeholder instead of a real
-# value - "***" exactly, or suspiciously short for a known-long field
-# (DB_URL, RINGCENTRAL_JWT, TOKEN_SECRET_KEY, API keys). Makes no
-# changes.
+# Throwaway, never-merged diagnostic branch. Read-only: the user says
+# the upload step on Prod is STILL failing with "Something went wrong"
+# right now, even after the AWS_REGION fix (which verified fine via a
+# direct S3Actions test). Re-checking: current AWS_REGION value (did
+# it revert?), and the actual most recent errors from paai_api's real
+# traffic (not a synthetic test) to find the real failing request.
+# Makes no changes.
 
 on:
   workflow_dispatch:
@@ -44,50 +43,18 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Sweep .env for masked-placeholder-looking values
+    - name: Re-check current state and real recent errors
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        python3 - << 'PYEOF'
-        kv = {}
-        order = []
-        with open('.env') as f:
-            for line in f:
-                line = line.rstrip('\n')
-                if '=' not in line:
-                    continue
-                key, _, value = line.partition('=')
-                kv[key] = value
-                order.append(key)
-
-        # Fields where a short/placeholder-looking value would be an
-        # obvious red flag given what they're normally expected to be.
-        min_expected_length = {
-            'DB_URL': 100,
-            'RINGCENTRAL_JWT': 300,
-            'RINGCENTRAL_CLIENT_SECRET': 15,
-            'TOKEN_SECRET_KEY': 30,
-            'LLM_OPENAI_API_KEY': 20,
-            'EMAIL_SMTP_PASSWORD': 10,
-            'AWS_REGION': 6,
-        }
-
-        print('--- Every key and value length ---')
-        for key in order:
-            print(f'{key}: length {len(kv[key])}')
-
-        print()
-        print('--- Flags ---')
-        flagged = False
-        for key, value in kv.items():
-            if value == '***':
-                print(f'FLAG: {key} is literally the masked placeholder \"***\"')
-                flagged = True
-            min_len = min_expected_length.get(key)
-            if min_len and len(value) < min_len:
-                print(f'FLAG: {key} is only {len(value)} chars, expected at least {min_len}')
-                flagged = True
-        if not flagged:
-            print('No flags - nothing else looks corrupted.')
-        PYEOF
+        echo "--- AWS_REGION value right now ---"
+        grep '^AWS_REGION=' .env
+        echo "--- Container status ---"
+        docker compose ps
+        echo "--- Container start times (did anything restart/crash recently?) ---"
+        docker inspect --format '{{.Name}}: StartedAt={{.State.StartedAt}} Restarting={{.State.Restarting}} Status={{.State.Status}}' local_paai_api paai_celery_worker paai_celery_beat
+        echo "--- Last 400 lines of paai_api logs, filtered to errors/tracebacks ---"
+        docker compose logs --tail=400 paai_api 2>&1 | grep -iE "traceback|error|exception|500 internal" -A 3 | tail -150
+        echo "--- Last 30 lines of paai_api logs, unfiltered (most recent activity) ---"
+        docker compose logs --tail=30 paai_api 2>&1
         EOF
