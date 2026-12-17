@@ -53,7 +53,7 @@ jobs:
         echo "--- Container status ---"
         docker compose ps
         echo "--- Confirm PR #153's fix is actually in the running code ---"
-        docker compose exec -T paai_api grep -n "already_attached" services/fax/fax_service.py || echo "NOT FOUND - deploy may not include it"
+        docker compose exec -T paai_api grep -n "already_attached" services/fax/fax_service.py < /dev/null || echo "NOT FOUND - deploy may not include it"
         echo "--- Full functional check: DB, S3, RingCentral ---"
         docker compose exec -T paai_api uv run python -c "
         import asyncio
