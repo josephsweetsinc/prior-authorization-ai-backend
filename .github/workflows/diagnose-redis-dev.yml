@@ -1,12 +1,12 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Read-only. Confirmed only
-# one Prod instance exists, and .env's mtime (16:45:14) matches exactly
-# when AWS_REGION was fixed - yet a later read showed "***" again with
-# no mtime change in between, which doesn't add up. Getting the raw,
-# unambiguous file content (full cat, byte count, every line matching
-# AWS_REGION with line numbers) to settle whether there's a duplicate
-# line, a parsing quirk, or something else. Makes no changes.
+# Throwaway, never-merged diagnostic branch. Read-only. Prod's
+# AWS_BUCKET_NAME is set to "prior-authorization-ai-backend-dev-upload"
+# (the Dev bucket), causing real AccessDenied/403 errors reading back
+# previously uploaded files (presigned URLs, AI verification checks).
+# Listing actual S3 buckets to find the real Prod bucket name, and
+# checking what Dev's own .env has for AWS_BUCKET_NAME for comparison.
+# Makes no changes.
 
 on:
   workflow_dispatch:
@@ -26,46 +26,48 @@ jobs:
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         aws-region: ${{ secrets.AWS_REGION }}
 
-    - name: Get ssh key
+    - name: List all S3 buckets
       run: |
-        echo "${{ secrets.SSH_KEY }}" > ../id_ed25519
-        chmod 600 ../id_ed25519
+        aws s3api list-buckets --query "Buckets[].Name" --output table
 
     - name: Get repo name
       run: |
         echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
 
-    - name: Get ec2 instance IP
+    - name: Get prod ec2 instance IP
       run: |
         PUBLIC_IP=$(aws ec2 describe-instances \
-          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
+          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-prod" "Name=instance-state-name,Values=running" \
           --query "Reservations[0].Instances[0].PublicIpAddress" \
           --output text)
-        echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
+        echo "PROD_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Get unambiguous raw facts about .env
+    - name: Get dev ec2 instance IP
       run: |
-        ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
-        cd ~/prior-authorization-ai-backend
-        echo "--- pwd ---"
-        pwd
-        echo "--- realpath .env ---"
-        realpath .env
-        echo "--- .env size in bytes and mtime ---"
-        stat --format='size=%s bytes, mtime=%y' .env
-        echo "--- md5sum of .env ---"
-        md5sum .env
-        echo "--- every line number matching AWS_REGION (grep -n) ---"
-        grep -n 'AWS_REGION' .env
-        echo "--- total line count ---"
-        wc -l .env
-        echo "--- xxd of just the AWS_REGION line(s), byte-exact ---"
-        grep -n '^AWS_REGION=' .env | while IFS=: read -r lineno rest; do
-          echo "line $lineno:"
-          sed -n "${lineno}p" .env | xxd | head -5
-        done
-        echo "--- is .env a symlink? ---"
-        ls -la .env
-        echo "--- does docker compose actually reference this exact .env path? ---"
-        cat compose.yml docker-compose.yml docker-compose.yaml 2>/dev/null | grep -B2 -A2 'env_file' | head -20
-        EOF
+        PUBLIC_IP=$(aws ec2 describe-instances \
+          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-dev" "Name=instance-state-name,Values=running" \
+          --query "Reservations[0].Instances[0].PublicIpAddress" \
+          --output text)
+        echo "DEV_IP=$PUBLIC_IP" >> $GITHUB_ENV
+
+    - name: Get ssh key
+      run: |
+        echo "${{ secrets.SSH_KEY }}" > ../id_ed25519
+        chmod 600 ../id_ed25519
+
+    - name: Compare AWS_BUCKET_NAME between prod and dev .env
+      run: |
+        echo "--- Prod .env AWS_BUCKET_NAME ---"
+        ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PROD_IP }} \
+          "cd ~/prior-authorization-ai-backend && grep '^AWS_BUCKET_NAME=' .env"
+        echo "--- Dev .env AWS_BUCKET_NAME ---"
+        ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.DEV_IP }} \
+          "cd ~/prior-authorization-ai-backend && grep '^AWS_BUCKET_NAME=' .env"
+
+    - name: Check what prod's IAM role is actually allowed to access
+      run: |
+        ROLE_ARN=$(ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PROD_IP }} \
+          "curl -s -m 3 http://169.254.169.254/latest/meta-data/iam/security-credentials/")
+        echo "Prod instance role name: $ROLE_ARN"
+        aws iam list-role-policies --role-name "$ROLE_ARN" 2>&1 || true
+        aws iam list-attached-role-policies --role-name "$ROLE_ARN" 2>&1 || true
