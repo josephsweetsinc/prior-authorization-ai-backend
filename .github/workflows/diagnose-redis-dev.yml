@@ -1,14 +1,16 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Prod is fully down
-# (0 containers running) - disk cleanup via Docker pruning alone
-# wasn't enough (900M -> 2.6G free, but a 3-image rebuild still ran
-# out of space). This finds what's actually consuming disk at the OS
-# level and cleans more aggressively (apt cache, old kernels, journal
-# logs) before retrying.
+# Throwaway, never-merged diagnostic branch. Rotating Neon DB_URL on Prod:
+# apply the new value passed as a dispatch input directly to Prod's .env
+# server-side (never committed, never printed), restart containers, and
+# verify with a real DB query (not just a health-check ping).
 
 on:
   workflow_dispatch:
+    inputs:
+      new_db_url:
+        description: "New DB_URL value to apply to Prod's .env"
+        required: true
 
 env:
   ENVIRONMENT: prod
@@ -42,47 +44,56 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Find what's consuming disk, clean aggressively, rebuild
+    - name: Apply new DB_URL to Prod .env, restart, verify
+      env:
+        NEW_DB_URL: ${{ inputs.new_db_url }}
       run: |
+        scp -o StrictHostKeyChecking=no -i ../id_ed25519 /dev/stdin ubuntu@${{ env.PUBLIC_IP }}:/tmp/new_db_url.txt <<< "$NEW_DB_URL"
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- Top-level disk usage breakdown ---"
-        sudo du -h --max-depth=1 / 2>/dev/null | sort -rh | head -15
-        echo "--- /var breakdown ---"
-        sudo du -h --max-depth=1 /var 2>/dev/null | sort -rh | head -10
-        echo "--- Old kernels installed ---"
-        dpkg -l | grep linux-image | wc -l
-        echo "--- Journal log size ---"
-        sudo journalctl --disk-usage 2>/dev/null || true
-        echo "--- Cleaning: apt cache ---"
-        sudo apt-get clean
-        sudo rm -rf /var/cache/apt/archives/*.deb
-        echo "--- Cleaning: old kernels (keep current + 1 previous) ---"
-        sudo apt-get autoremove -y --purge
-        echo "--- Cleaning: journal logs older than 1 day ---"
-        sudo journalctl --vacuum-time=1d
-        echo "--- Cleaning: docker build cache/images again ---"
-        docker system prune -af --volumes
-        docker builder prune --all --force
-        echo "--- Disk usage after aggressive cleanup ---"
-        df -h /
-        echo "--- Rebuilding and starting containers ---"
-        docker compose up -d --build
-        sleep 25
-        echo "--- Container status ---"
+        python3 - << 'PYEOF'
+        import re
+
+        valid_key = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+        kv = {}
+        order = []
+        with open('.env') as f:
+            for line in f:
+                line = line.rstrip('\n')
+                if '=' not in line:
+                    continue
+                key, _, value = line.partition('=')
+                if not valid_key.match(key):
+                    continue
+                if key not in kv:
+                    order.append(key)
+                kv[key] = value
+
+        with open('/tmp/new_db_url.txt') as f:
+            new_url = f.read().strip()
+        kv['DB_URL'] = new_url
+
+        with open('.env', 'w') as f:
+            for key in order:
+                f.write(f'{key}={kv[key]}\n')
+
+        print('DB_URL updated, new length:', len(new_url))
+        PYEOF
+        rm -f /tmp/new_db_url.txt
+        echo "--- Restarting containers to pick up new .env ---"
+        docker compose up -d
+        sleep 15
         docker compose ps
-        echo "--- Verify token fetch with new JWT ---"
+        echo "--- Verify with a real DB query ---"
         docker compose exec -T paai_api uv run python -c "
         import asyncio
-        from services.fax.ringcentral_client import RingCentralClient
+        from sqlalchemy import text
+        from config.database import async_session_maker
 
         async def main():
-            client = RingCentralClient()
-            try:
-                token = await client._get_access_token()
-                print('RingCentral auth SUCCEEDED, token length:', len(token))
-            finally:
-                await client.aclose()
+            async with async_session_maker() as session:
+                result = await session.execute(text('SELECT count(*) FROM incoming_faxes'))
+                print('incoming_faxes count:', result.scalar())
 
         asyncio.run(main())
         " < /dev/null
