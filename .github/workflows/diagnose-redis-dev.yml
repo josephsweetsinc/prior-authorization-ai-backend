@@ -1,12 +1,13 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Fixing a live Prod outage:
-# AWS_REGION in Prod's .env got corrupted to the literal string "***"
-# (picked up from a GitHub Actions log where the real value was masked,
-# during an earlier .env reconstruction). This breaks every AWS/S3 call
-# app-wide (uploads, notifications, fax processing). Reads the real
-# value from secrets.AWS_REGION server-side (never through chat), fixes
-# .env, restarts, and verifies with a real S3 round-trip.
+# Throwaway, never-merged diagnostic branch. Read-only sanity sweep
+# after finding AWS_REGION corrupted to the literal "***" (picked up
+# from a masked GitHub Actions log during an earlier .env
+# reconstruction). Checks every .env value's length and flags any that
+# look like they could be a masked placeholder instead of a real
+# value - "***" exactly, or suspiciously short for a known-long field
+# (DB_URL, RINGCENTRAL_JWT, TOKEN_SECRET_KEY, API keys). Makes no
+# changes.
 
 on:
   workflow_dispatch:
@@ -43,19 +44,11 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Fix AWS_REGION on Prod .env, restart, verify
-      env:
-        REAL_AWS_REGION: ${{ secrets.AWS_REGION }}
+    - name: Sweep .env for masked-placeholder-looking values
       run: |
-        printf '%s' "$REAL_AWS_REGION" > /tmp/real_aws_region_local.txt
-        scp -o StrictHostKeyChecking=no -i ../id_ed25519 /tmp/real_aws_region_local.txt ubuntu@${{ env.PUBLIC_IP }}:/tmp/real_aws_region.txt
-        rm -f /tmp/real_aws_region_local.txt
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
         python3 - << 'PYEOF'
-        import re
-
-        valid_key = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
         kv = {}
         order = []
         with open('.env') as f:
@@ -64,44 +57,37 @@ jobs:
                 if '=' not in line:
                     continue
                 key, _, value = line.partition('=')
-                if not valid_key.match(key):
-                    continue
-                if key not in kv:
-                    order.append(key)
                 kv[key] = value
+                order.append(key)
 
-        with open('/tmp/real_aws_region.txt') as f:
-            real_region = f.read().strip()
-        print('old AWS_REGION value:', repr(kv.get('AWS_REGION')))
-        kv['AWS_REGION'] = real_region
+        # Fields where a short/placeholder-looking value would be an
+        # obvious red flag given what they're normally expected to be.
+        min_expected_length = {
+            'DB_URL': 100,
+            'RINGCENTRAL_JWT': 300,
+            'RINGCENTRAL_CLIENT_SECRET': 15,
+            'TOKEN_SECRET_KEY': 30,
+            'LLM_OPENAI_API_KEY': 20,
+            'EMAIL_SMTP_PASSWORD': 10,
+            'AWS_REGION': 6,
+        }
 
-        with open('.env', 'w') as f:
-            for key in order:
-                f.write(f'{key}={kv[key]}\n')
+        print('--- Every key and value length ---')
+        for key in order:
+            print(f'{key}: length {len(kv[key])}')
 
-        print('AWS_REGION fixed, new length:', len(real_region))
+        print()
+        print('--- Flags ---')
+        flagged = False
+        for key, value in kv.items():
+            if value == '***':
+                print(f'FLAG: {key} is literally the masked placeholder \"***\"')
+                flagged = True
+            min_len = min_expected_length.get(key)
+            if min_len and len(value) < min_len:
+                print(f'FLAG: {key} is only {len(value)} chars, expected at least {min_len}')
+                flagged = True
+        if not flagged:
+            print('No flags - nothing else looks corrupted.')
         PYEOF
-        rm -f /tmp/real_aws_region.txt
-        echo "--- Restarting containers to pick up new .env ---"
-        docker compose up -d
-        sleep 15
-        docker compose ps
-        echo "--- Verify with a real S3 round-trip ---"
-        docker compose exec -T paai_api uv run python -c "
-        import io
-        from services.aws.actions import S3Actions, generate_storage_key
-
-        s3 = S3Actions()
-        key = generate_storage_key(prefix='diagnostics/upload-check', file_extension='.txt')
-        s3.upload_to_s3(key, io.BytesIO(b'diagnostic upload check'), content_type='text/plain')
-        print('S3 UPLOAD SUCCEEDED, key:', key)
-        url = s3.get_presigned_url(key=key)
-        print('presigned url length:', len(url))
-        " < /dev/null
-        echo "--- Health check ---"
-        docker compose exec -T paai_api uv run python -c "
-        import urllib.request
-        resp = urllib.request.urlopen('http://localhost:8000/api/v1/health/')
-        print('health status:', resp.status, resp.read())
-        " < /dev/null
         EOF
