@@ -45,7 +45,9 @@ jobs:
       env:
         NEW_SMTP_PASSWORD: ${{ secrets.TEMP_SMTP_PASSWORD_ROTATE }}
       run: |
-        scp -o StrictHostKeyChecking=no -i ../id_ed25519 /dev/stdin ubuntu@${{ env.PUBLIC_IP }}:/tmp/new_smtp_password.txt <<< "$NEW_SMTP_PASSWORD"
+        printf '%s' "$NEW_SMTP_PASSWORD" > /tmp/new_smtp_password_local.txt
+        scp -o StrictHostKeyChecking=no -i ../id_ed25519 /tmp/new_smtp_password_local.txt ubuntu@${{ env.PUBLIC_IP }}:/tmp/new_smtp_password.txt
+        rm -f /tmp/new_smtp_password_local.txt
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
         python3 - << 'PYEOF'
