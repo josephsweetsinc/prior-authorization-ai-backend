@@ -602,6 +602,63 @@ class TestFaxService:
             )
 
     @pytest.mark.asyncio
+    async def test_manual_link_creates_request_file(
+        self,
+        service,
+        user_factory,
+        ambulance_request_factory,
+        request_file_dao,
+    ):
+        """Test that a manual link also registers the fax's document
+        as a RequestFile, so the submission gate's document check can
+        find it without someone re-uploading the same fax by hand.
+        """  # noqa: D205
+        admin = await user_factory(email='admin@example.com')
+        request = await ambulance_request_factory(user_id=admin.id)
+        fax = await service.process_inbound_message('rc-manual-link')
+
+        linked = await service.link_fax_to_request(
+            fax_id=fax.id,
+            request_id=request.id,
+            matched_by_user_id=admin.id,
+        )
+
+        assert linked.request_id == request.id
+        files = await request_file_dao.get_by_request_id(request.id)
+        assert len(files) == 1
+        assert files[0].s3_key == fax.s3_key
+        assert files[0].uploaded_by_user_id == admin.id
+
+    @pytest.mark.asyncio
+    async def test_manual_link_does_not_duplicate_request_file(
+        self,
+        service,
+        user_factory,
+        ambulance_request_factory,
+        request_file_dao,
+    ):
+        """Test that re-linking the same fax to the same request does
+        not create a second RequestFile for the same document.
+        """  # noqa: D205
+        admin = await user_factory(email='admin2@example.com')
+        request = await ambulance_request_factory(user_id=admin.id)
+        fax = await service.process_inbound_message('rc-manual-relink')
+
+        await service.link_fax_to_request(
+            fax_id=fax.id,
+            request_id=request.id,
+            matched_by_user_id=admin.id,
+        )
+        await service.link_fax_to_request(
+            fax_id=fax.id,
+            request_id=request.id,
+            matched_by_user_id=admin.id,
+        )
+
+        files = await request_file_dao.get_by_request_id(request.id)
+        assert len(files) == 1
+
+    @pytest.mark.asyncio
     async def test_send_outbound_fax_success(
         self, service, mock_ringcentral_client
     ):
