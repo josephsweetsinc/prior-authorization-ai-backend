@@ -1,80 +1,22 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Fixing the real root cause
-# of the Prod upload/read issues: the managed IAM policy
-# prior-authorization-ai-backend-prod-s3-policy only grants
-# GetObject+PutObject on the DEV bucket's objects
-# (prior-authorization-ai-backend-dev-upload/*) - no ListBucket, no
-# DeleteObject (used elsewhere in the app, e.g. profile pictures), and
-# wrong bucket entirely. New version points everything at the real Prod
-# bucket (prior-authorization-ai-backend-prod-upload) with the full set
-# of actions the app actually uses (grep-confirmed: GetObject,
-# PutObject, DeleteObject in services/user.py; ListBucket added for
-# correctness/to avoid the AccessDenied-citing-ListBucket quirk seen in
-# traffic logs). After this, also fixes AWS_BUCKET_NAME on Prod's .env
-# back to the real bucket and verifies with a full S3 round-trip
-# (upload, get, delete, presigned URL).
+# Throwaway, never-merged diagnostic branch. Read-only. Post-deploy
+# verification after the first deploy-to-prod run since removing the
+# .env-overwrite step: confirming AWS_BUCKET_NAME/AWS_REGION kept
+# tonight's fixes (not reverted), the manual-link RequestFile fix
+# (PR #153) is actually running, and a full functional check
+# (DB, S3, RingCentral, health). Makes no changes.
 
 on:
   workflow_dispatch:
 
 env:
   ENVIRONMENT: prod
-  POLICY_ARN: arn:aws:iam::502309351061:policy/prior-authorization-ai-backend-prod-s3-policy
-  PROD_BUCKET: prior-authorization-ai-backend-prod-upload
 
 jobs:
-  fix-iam-policy:
+  diagnose-redis:
     runs-on: ubuntu-latest
-    steps:
-    - name: Configure AWS credentials
-      uses: aws-actions/configure-aws-credentials@v4
-      with:
-        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-        aws-region: ${{ secrets.AWS_REGION }}
 
-    - name: Write new policy document
-      run: |
-        cat > new-policy.json << 'EOF'
-        {
-            "Version": "2012-10-17",
-            "Statement": [
-                {
-                    "Sid": "ObjectAccess",
-                    "Effect": "Allow",
-                    "Action": [
-                        "s3:GetObject",
-                        "s3:PutObject",
-                        "s3:DeleteObject"
-                    ],
-                    "Resource": "arn:aws:s3:::${{ env.PROD_BUCKET }}/*"
-                },
-                {
-                    "Sid": "BucketListing",
-                    "Effect": "Allow",
-                    "Action": "s3:ListBucket",
-                    "Resource": "arn:aws:s3:::${{ env.PROD_BUCKET }}"
-                }
-            ]
-        }
-        EOF
-        cat new-policy.json
-
-    - name: Create new policy version and set as default
-      run: |
-        aws iam create-policy-version \
-          --policy-arn "${{ env.POLICY_ARN }}" \
-          --policy-document file://new-policy.json \
-          --set-as-default
-        echo "--- Confirm new default version ---"
-        aws iam get-policy --policy-arn "${{ env.POLICY_ARN }}" --query "Policy.DefaultVersionId" --output text
-        DEFAULT_VERSION=$(aws iam get-policy --policy-arn "${{ env.POLICY_ARN }}" --query "Policy.DefaultVersionId" --output text)
-        aws iam get-policy-version --policy-arn "${{ env.POLICY_ARN }}" --version-id "$DEFAULT_VERSION" --query "PolicyVersion.Document" --output json
-
-  fix-env-and-verify:
-    needs: fix-iam-policy
-    runs-on: ubuntu-latest
     steps:
     - name: Configure AWS credentials
       uses: aws-actions/configure-aws-credentials@v4
@@ -100,68 +42,46 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: IAM changes can take a few seconds to propagate
-      run: sleep 15
-
-    - name: Fix AWS_BUCKET_NAME on Prod .env, restart, verify full round-trip
+    - name: Post-deploy verification
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
-        set -e
         cd ~/prior-authorization-ai-backend
-        python3 - << 'PYEOF'
-        import re
-
-        valid_key = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
-        kv = {}
-        order = []
-        with open('.env') as f:
-            for line in f:
-                line = line.rstrip('\n')
-                if '=' not in line:
-                    continue
-                key, _, value = line.partition('=')
-                if not valid_key.match(key):
-                    continue
-                if key not in kv:
-                    order.append(key)
-                kv[key] = value
-
-        print('AWS_BUCKET_NAME before:', repr(kv.get('AWS_BUCKET_NAME')))
-        kv['AWS_BUCKET_NAME'] = 'prior-authorization-ai-backend-prod-upload'
-
-        with open('.env', 'w') as f:
-            for key in order:
-                f.write(f'{key}={kv[key]}\n')
-
-        print('AWS_BUCKET_NAME now:', kv['AWS_BUCKET_NAME'])
-        PYEOF
-        echo "--- Restarting containers ---"
-        docker compose up -d
-        sleep 15
+        echo "--- Deployed commit ---"
+        git log -1 --oneline
+        echo "--- AWS_BUCKET_NAME and AWS_REGION kept their fixed values? ---"
+        grep -E '^AWS_BUCKET_NAME=|^AWS_REGION=' .env
+        echo "--- Container status ---"
         docker compose ps
-        echo "--- Full S3 round-trip: upload, head/presign, get, delete ---"
+        echo "--- Confirm PR #153's fix is actually in the running code ---"
+        docker compose exec -T paai_api grep -n "already_attached" services/fax/fax_service.py || echo "NOT FOUND - deploy may not include it"
+        echo "--- Full functional check: DB, S3, RingCentral ---"
         docker compose exec -T paai_api uv run python -c "
-        import io
+        import asyncio
+        from sqlalchemy import text
+        from config.database import async_session_maker
         from services.aws.actions import S3Actions, generate_storage_key
+        from services.fax.ringcentral_client import RingCentralClient
+        import io
 
-        s3 = S3Actions()
-        print('bucket in use:', s3.aws_bucket_name)
+        async def main():
+            async with async_session_maker() as session:
+                result = await session.execute(text('SELECT count(*) FROM incoming_faxes'))
+                print('DB OK, incoming_faxes count:', result.scalar())
 
-        key = generate_storage_key(prefix='diagnostics/iam-fix-check', file_extension='.txt')
-        s3.upload_to_s3(key, io.BytesIO(b'iam fix check'), content_type='text/plain')
-        print('1) UPLOAD SUCCEEDED, key:', key)
+            s3 = S3Actions()
+            key = generate_storage_key(prefix='diagnostics/post-deploy-check', file_extension='.txt')
+            s3.upload_to_s3(key, io.BytesIO(b'post deploy check'), content_type='text/plain')
+            s3.s3_client.delete_object(Bucket=s3.aws_bucket_name, Key=key)
+            print('S3 OK, bucket:', s3.aws_bucket_name)
 
-        url = s3.get_presigned_url(key=key)
-        print('2) PRESIGNED URL SUCCEEDED (head_object check passed), length:', len(url))
+            client = RingCentralClient()
+            try:
+                token = await client._get_access_token()
+                print('RingCentral OK, token length:', len(token))
+            finally:
+                await client.aclose()
 
-        obj = s3.s3_client.get_object(Bucket=s3.aws_bucket_name, Key=key)
-        print('3) GET OBJECT SUCCEEDED, body:', obj['Body'].read())
-
-        s3.s3_client.delete_object(Bucket=s3.aws_bucket_name, Key=key)
-        print('4) DELETE OBJECT SUCCEEDED')
-
-        listing = s3.s3_client.list_objects_v2(Bucket=s3.aws_bucket_name, Prefix='diagnostics/', MaxKeys=1)
-        print('5) LIST BUCKET SUCCEEDED, KeyCount:', listing.get('KeyCount'))
+        asyncio.run(main())
         " < /dev/null
         echo "--- Health check ---"
         docker compose exec -T paai_api uv run python -c "
