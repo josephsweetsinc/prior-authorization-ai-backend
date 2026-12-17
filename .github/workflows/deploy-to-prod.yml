@@ -96,7 +96,13 @@ jobs:
         git reset --hard origin/main
         git checkout main
         git pull
-        echo "${{ secrets.ENV }}" > .env
+        # .env is deliberately NOT rewritten from the ENV secret here -
+        # it's maintained directly on the server (rotations are applied
+        # live via SSH, one value at a time), and that secret can go
+        # stale between rotations. Overwriting .env from it on every
+        # deploy would silently revert Prod to whatever was last pasted
+        # into the secret, undoing live fixes without any error or
+        # warning.
         docker compose down
         # See deploy-changes-to-dev.yml - same force-remove step, for
         # the same reason: a container left behind by an earlier
