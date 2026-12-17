@@ -1,0 +1,82 @@
+name: Clean up Prod disk space
+
+# Frees disk space on the Prod box. Added after a real production
+# outage: the disk filled to 97% used (900MB free on a 29GB volume),
+# and a routine container rebuild during a credential rotation failed
+# with "no space left on device", taking all 4 containers down.
+#
+# Docker image layers/build cache from repeated rebuilds were part of
+# it, but the bigger culprits turned out to be OS-level: accumulated
+# apt package cache, old kernel packages never auto-removed, and
+# systemd journal logs. A Docker-only prune (docker system prune -af)
+# freed 900MB -> 2.6GB, which still wasn't enough for a 3-image
+# rebuild; the full cleanup below (apt cache + old kernels + journal
+# vacuum + Docker prune) freed 900MB -> 23GB on the box that failed.
+#
+# Runs weekly on its own (so this can't quietly build up to another
+# outage between manual checks) and can also be triggered manually,
+# e.g. right before a deploy if disk is suspected to be tight. Safe to
+# run any time: only removes reclaimable package cache, old kernel
+# packages (apt-get autoremove), journal entries older than 2 days,
+# and unused Docker images/build cache/volumes - never the live .env,
+# the current kernel, or anything application data depends on.
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Sundays 03:17 UTC - low-traffic, off-the-hour to avoid pile-ups
+    # with other scheduled jobs.
+    - cron: '17 3 * * 0'
+
+env:
+  ENVIRONMENT: prod
+
+jobs:
+  clean-disk:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: ${{ secrets.AWS_REGION }}
+
+    - name: Get ssh key
+      run: |
+        echo "${{ secrets.SSH_KEY }}" > ../id_ed25519
+        chmod 600 ../id_ed25519
+
+    - name: Get repo name
+      run: |
+        echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
+
+    - name: Get ec2 instance IP
+      run: |
+        PUBLIC_IP=$(aws ec2 describe-instances \
+          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
+          --query "Reservations[0].Instances[0].PublicIpAddress" \
+          --output text)
+
+        echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
+
+    - name: Clean up disk space
+      run: |
+        ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
+        cd ~/prior-authorization-ai-backend
+        echo "--- Disk usage before ---"
+        df -h /
+        echo "--- Cleaning apt package cache ---"
+        sudo apt-get clean
+        sudo rm -rf /var/cache/apt/archives/*.deb
+        echo "--- Removing old kernel packages no longer needed ---"
+        sudo apt-get autoremove -y --purge
+        echo "--- Vacuuming systemd journal logs older than 2 days ---"
+        sudo journalctl --vacuum-time=2d
+        echo "--- Pruning Docker (images, containers, build cache, volumes not in use) ---"
+        docker system prune -af --volumes
+        docker builder prune -af
+        echo "--- Disk usage after ---"
+        df -h /
+        EOF
