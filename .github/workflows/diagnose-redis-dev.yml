@@ -1,12 +1,15 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Read-only: the user says
-# the upload step on Prod is STILL failing with "Something went wrong"
-# right now, even after the AWS_REGION fix (which verified fine via a
-# direct S3Actions test). Re-checking: current AWS_REGION value (did
-# it revert?), and the actual most recent errors from paai_api's real
-# traffic (not a synthetic test) to find the real failing request.
-# Makes no changes.
+# Throwaway, never-merged diagnostic branch. Read-only. Two things to
+# check: (1) whether there's more than one EC2 instance tagged for
+# prod, which would explain the AWS_REGION fix appearing to have
+# reverted (different instance each time) - a previous check found
+# AWS_REGION back to "***" with the container never having restarted
+# since the fix, which doesn't add up if it's the same box. (2) real
+# traffic logs showed a genuine separate bug: AccessDenied against
+# bucket "prior-authorization-ai-backend-dev-upload" - Prod's app may
+# be pointed at the DEV S3 bucket. Checking AWS_BUCKET_NAME too. Makes
+# no changes.
 
 on:
   workflow_dispatch:
@@ -26,35 +29,46 @@ jobs:
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         aws-region: ${{ secrets.AWS_REGION }}
 
+    - name: Get repo name
+      run: |
+        echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
+
+    - name: List ALL instances tagged for prod (not just [0])
+      run: |
+        echo "--- All running instances tagged ${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }} ---"
+        aws ec2 describe-instances \
+          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
+          --query "Reservations[].Instances[].{ID:InstanceId,IP:PublicIpAddress,Launched:LaunchTime}" \
+          --output table
+        echo "--- All instances (any state) with 'prod' anywhere in their Name tag ---"
+        aws ec2 describe-instances \
+          --filters "Name=tag:Name,Values=*prod*" \
+          --query "Reservations[].Instances[].{ID:InstanceId,IP:PublicIpAddress,State:State.Name,Name:Tags[?Key=='Name']|[0].Value}" \
+          --output table
+
     - name: Get ssh key
       run: |
         echo "${{ secrets.SSH_KEY }}" > ../id_ed25519
         chmod 600 ../id_ed25519
 
-    - name: Get repo name
-      run: |
-        echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
-
-    - name: Get ec2 instance IP
+    - name: Get ec2 instance IP (same query the deploy/fix workflows use)
       run: |
         PUBLIC_IP=$(aws ec2 describe-instances \
           --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
           --query "Reservations[0].Instances[0].PublicIpAddress" \
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
+        echo "Resolved PUBLIC_IP=$PUBLIC_IP"
 
-    - name: Re-check current state and real recent errors
+    - name: Check this box's actual current state
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- AWS_REGION value right now ---"
-        grep '^AWS_REGION=' .env
-        echo "--- Container status ---"
-        docker compose ps
-        echo "--- Container start times (did anything restart/crash recently?) ---"
-        docker inspect --format '{{.Name}}: StartedAt={{.State.StartedAt}} Restarting={{.State.Restarting}} Status={{.State.Status}}' local_paai_api paai_celery_worker paai_celery_beat
-        echo "--- Last 400 lines of paai_api logs, filtered to errors/tracebacks ---"
-        docker compose logs --tail=400 paai_api 2>&1 | grep -iE "traceback|error|exception|500 internal" -A 3 | tail -150
-        echo "--- Last 30 lines of paai_api logs, unfiltered (most recent activity) ---"
-        docker compose logs --tail=30 paai_api 2>&1
+        echo "--- hostname / instance id ---"
+        curl -s -m 3 http://169.254.169.254/latest/meta-data/instance-id
+        echo
+        echo "--- AWS_REGION and AWS_BUCKET_NAME right now ---"
+        grep -E '^AWS_REGION=|^AWS_BUCKET_NAME=' .env
+        echo "--- .env file mtime ---"
+        stat -c '%y' .env
         EOF
