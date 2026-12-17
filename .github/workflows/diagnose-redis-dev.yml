@@ -1,10 +1,12 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Read-only: investigating a
-# live "Something went wrong" error on Prod's document upload step
-# (Create New Request, step 1). Checks disk space, ENV/AWS config
-# presence, a real S3 round-trip through the app's own upload path, and
-# recent paai_api logs for the actual error. Makes no changes.
+# Throwaway, never-merged diagnostic branch. Fixing a live Prod outage:
+# AWS_REGION in Prod's .env got corrupted to the literal string "***"
+# (picked up from a GitHub Actions log where the real value was masked,
+# during an earlier .env reconstruction). This breaks every AWS/S3 call
+# app-wide (uploads, notifications, fax processing). Reads the real
+# value from secrets.AWS_REGION server-side (never through chat), fixes
+# .env, restarts, and verifies with a real S3 round-trip.
 
 on:
   workflow_dispatch:
@@ -41,47 +43,65 @@ jobs:
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
 
-    - name: Diagnose upload path
+    - name: Fix AWS_REGION on Prod .env, restart, verify
+      env:
+        REAL_AWS_REGION: ${{ secrets.AWS_REGION }}
       run: |
+        printf '%s' "$REAL_AWS_REGION" > /tmp/real_aws_region_local.txt
+        scp -o StrictHostKeyChecking=no -i ../id_ed25519 /tmp/real_aws_region_local.txt ubuntu@${{ env.PUBLIC_IP }}:/tmp/real_aws_region.txt
+        rm -f /tmp/real_aws_region_local.txt
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- Disk space ---"
-        df -h /
-        echo "--- Container status ---"
-        docker compose ps
-        echo "--- .env config (keys only, no values) ---"
-        grep -o '^[A-Za-z_][A-Za-z0-9_]*=' .env | sort
-        echo "--- ENV value ---"
-        grep '^ENV=' .env
-        echo "--- AWS key presence (length only) ---"
-        python3 -c "
+        python3 - << 'PYEOF'
+        import re
+
+        valid_key = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
         kv = {}
+        order = []
         with open('.env') as f:
             for line in f:
-                if '=' in line:
-                    k, _, v = line.rstrip('\n').partition('=')
-                    kv[k] = v
-        for key in ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_REGION', 'AWS_S3_BUCKET_NAME']:
-            v = kv.get(key)
-            print(key, '- present, length', len(v)) if v else print(key, '- NOT SET')
-        "
-        echo "--- IAM instance profile (if relying on role instead of keys) ---"
-        curl -s -m 3 http://169.254.169.254/latest/meta-data/iam/security-credentials/ || echo "(no instance profile reachable)"
-        echo "--- Real S3 round-trip through the app's own S3Actions class ---"
+                line = line.rstrip('\n')
+                if '=' not in line:
+                    continue
+                key, _, value = line.partition('=')
+                if not valid_key.match(key):
+                    continue
+                if key not in kv:
+                    order.append(key)
+                kv[key] = value
+
+        with open('/tmp/real_aws_region.txt') as f:
+            real_region = f.read().strip()
+        print('old AWS_REGION value:', repr(kv.get('AWS_REGION')))
+        kv['AWS_REGION'] = real_region
+
+        with open('.env', 'w') as f:
+            for key in order:
+                f.write(f'{key}={kv[key]}\n')
+
+        print('AWS_REGION fixed, new length:', len(real_region))
+        PYEOF
+        rm -f /tmp/real_aws_region.txt
+        echo "--- Restarting containers to pick up new .env ---"
+        docker compose up -d
+        sleep 15
+        docker compose ps
+        echo "--- Verify with a real S3 round-trip ---"
         docker compose exec -T paai_api uv run python -c "
         import io
         from services.aws.actions import S3Actions, generate_storage_key
 
         s3 = S3Actions()
         key = generate_storage_key(prefix='diagnostics/upload-check', file_extension='.txt')
-        try:
-            s3.upload_to_s3(key, io.BytesIO(b'diagnostic upload check'), content_type='text/plain')
-            print('S3 UPLOAD SUCCEEDED, key:', key)
-            url = s3.get_presigned_url(key=key)
-            print('presigned url length:', len(url))
-        except Exception as e:
-            print('S3 UPLOAD FAILED:', repr(e))
+        s3.upload_to_s3(key, io.BytesIO(b'diagnostic upload check'), content_type='text/plain')
+        print('S3 UPLOAD SUCCEEDED, key:', key)
+        url = s3.get_presigned_url(key=key)
+        print('presigned url length:', len(url))
         " < /dev/null
-        echo "--- Recent paai_api logs mentioning upload/S3/error (last 200 lines scanned) ---"
-        docker compose logs --tail=200 paai_api 2>&1 | grep -iE "upload|s3|traceback|error|exception" | tail -60
+        echo "--- Health check ---"
+        docker compose exec -T paai_api uv run python -c "
+        import urllib.request
+        resp = urllib.request.urlopen('http://localhost:8000/api/v1/health/')
+        print('health status:', resp.status, resp.read())
+        " < /dev/null
         EOF
