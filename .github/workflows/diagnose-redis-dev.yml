@@ -1,16 +1,12 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. URGENT REVERT: switching
-# AWS_BUCKET_NAME to the correct prod bucket
-# (prior-authorization-ai-backend-prod-upload) broke new uploads
-# entirely - Prod's IAM role (prior-authorization-ai-backend-prod-s3-
-# role) is not authorized for s3:PutObject on that bucket at all. The
-# role's actual permissions only cover the Dev bucket. Reverting
-# AWS_BUCKET_NAME back to prior-authorization-ai-backend-dev-upload to
-# restore the ability to upload (the prior state - broken only for
-# *reading back* previously uploaded files, which is the lesser
-# problem) until the IAM policy itself can be fixed properly, which
-# needs explicit sign-off since it's a broader permissions change.
+# Throwaway, never-merged diagnostic branch. Read-only. Inspecting
+# Prod's IAM role (prior-authorization-ai-backend-prod-s3-role) to see
+# its exact current policy before fixing it - it currently allows
+# PutObject on the Dev bucket but not the real Prod bucket at all, and
+# real traffic shows it also lacks ListBucket/GetObject even on the Dev
+# bucket. Need the exact policy document to edit precisely rather than
+# guess. Makes no changes.
 
 on:
   workflow_dispatch:
@@ -30,74 +26,36 @@ jobs:
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         aws-region: ${{ secrets.AWS_REGION }}
 
-    - name: Get ssh key
-      run: |
-        echo "${{ secrets.SSH_KEY }}" > ../id_ed25519
-        chmod 600 ../id_ed25519
-
     - name: Get repo name
       run: |
         echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
 
-    - name: Get ec2 instance IP
+    - name: Find the prod instance's IAM role via its instance profile
       run: |
-        PUBLIC_IP=$(aws ec2 describe-instances \
-          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
-          --query "Reservations[0].Instances[0].PublicIpAddress" \
+        INSTANCE_ID=$(aws ec2 describe-instances \
+          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-prod" "Name=instance-state-name,Values=running" \
+          --query "Reservations[0].Instances[0].InstanceId" \
           --output text)
-        echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
+        echo "INSTANCE_ID=$INSTANCE_ID"
+        PROFILE_ARN=$(aws ec2 describe-instances \
+          --instance-ids "$INSTANCE_ID" \
+          --query "Reservations[0].Instances[0].IamInstanceProfile.Arn" \
+          --output text)
+        echo "PROFILE_ARN=$PROFILE_ARN"
+        PROFILE_NAME=$(basename "$PROFILE_ARN")
+        echo "PROFILE_NAME=$PROFILE_NAME" >> $GITHUB_ENV
+        ROLE_NAME=$(aws iam get-instance-profile --instance-profile-name "$PROFILE_NAME" --query "InstanceProfile.Roles[0].RoleName" --output text)
+        echo "ROLE_NAME=$ROLE_NAME" >> $GITHUB_ENV
+        echo "Resolved role: $ROLE_NAME"
 
-    - name: Revert AWS_BUCKET_NAME, restart, verify uploads work again
+    - name: Dump the role's exact inline and attached policies
       run: |
-        ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
-        set -e
-        cd ~/prior-authorization-ai-backend
-        python3 - << 'PYEOF'
-        import re
-
-        valid_key = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
-        kv = {}
-        order = []
-        with open('.env') as f:
-            for line in f:
-                line = line.rstrip('\n')
-                if '=' not in line:
-                    continue
-                key, _, value = line.partition('=')
-                if not valid_key.match(key):
-                    continue
-                if key not in kv:
-                    order.append(key)
-                kv[key] = value
-
-        print('AWS_BUCKET_NAME before revert:', repr(kv.get('AWS_BUCKET_NAME')))
-        kv['AWS_BUCKET_NAME'] = 'prior-authorization-ai-backend-dev-upload'
-
-        with open('.env', 'w') as f:
-            for key in order:
-                f.write(f'{key}={kv[key]}\n')
-
-        print('AWS_BUCKET_NAME reverted to:', kv['AWS_BUCKET_NAME'])
-        PYEOF
-        echo "--- Restarting containers ---"
-        docker compose up -d
-        sleep 15
-        docker compose ps
-        echo "--- Verify uploads work again (this is the thing that must pass) ---"
-        docker compose exec -T paai_api uv run python -c "
-        import io
-        from services.aws.actions import S3Actions, generate_storage_key
-
-        s3 = S3Actions()
-        print('bucket in use:', s3.aws_bucket_name)
-        key = generate_storage_key(prefix='diagnostics/revert-check', file_extension='.txt')
-        s3.upload_to_s3(key, io.BytesIO(b'revert check'), content_type='text/plain')
-        print('UPLOAD SUCCEEDED, key:', key)
-        " < /dev/null
-        echo "--- Health check ---"
-        docker compose exec -T paai_api uv run python -c "
-        import urllib.request
-        resp = urllib.request.urlopen('http://localhost:8000/api/v1/health/')
-        print('health status:', resp.status, resp.read())
-        " < /dev/null
-        EOF
+        echo "--- Inline policy names ---"
+        aws iam list-role-policies --role-name "${{ env.ROLE_NAME }}" --output table
+        echo "--- Attached managed policy names ---"
+        aws iam list-attached-role-policies --role-name "${{ env.ROLE_NAME }}" --output table
+        echo "--- Each inline policy's full document ---"
+        for pol in $(aws iam list-role-policies --role-name "${{ env.ROLE_NAME }}" --query "PolicyNames[]" --output text); do
+          echo "=== $pol ==="
+          aws iam get-role-policy --role-name "${{ env.ROLE_NAME }}" --policy-name "$pol" --query "PolicyDocument" --output json
+        done
