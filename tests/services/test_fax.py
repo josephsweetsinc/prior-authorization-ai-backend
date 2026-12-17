@@ -574,6 +574,24 @@ class TestFaxService:
         assert result.total_pages == 2
 
     @pytest.mark.asyncio
+    async def test_list_faxes_includes_download_url(
+        self, service, mock_s3_actions
+    ):
+        """Test that list_faxes includes a presigned download URL for
+        each item, same as get_fax does for a single fax.
+        """  # noqa: D205
+        created = await service.process_inbound_message('rc-list-url')
+
+        result = await service.list_faxes(page=1, limit=20)
+
+        assert result.items[0].download_url == (
+            'https://s3.example.com/presigned-url'
+        )
+        mock_s3_actions.get_presigned_url.assert_called_once_with(
+            key=created.s3_key
+        )
+
+    @pytest.mark.asyncio
     async def test_link_fax_to_request_not_found(self, service):
         """Test that linking a nonexistent fax raises."""
         with pytest.raises(FaxNotFoundException):
