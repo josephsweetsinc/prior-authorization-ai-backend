@@ -1,15 +1,12 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Read-only. Two things to
-# check: (1) whether there's more than one EC2 instance tagged for
-# prod, which would explain the AWS_REGION fix appearing to have
-# reverted (different instance each time) - a previous check found
-# AWS_REGION back to "***" with the container never having restarted
-# since the fix, which doesn't add up if it's the same box. (2) real
-# traffic logs showed a genuine separate bug: AccessDenied against
-# bucket "prior-authorization-ai-backend-dev-upload" - Prod's app may
-# be pointed at the DEV S3 bucket. Checking AWS_BUCKET_NAME too. Makes
-# no changes.
+# Throwaway, never-merged diagnostic branch. Read-only. Confirmed only
+# one Prod instance exists, and .env's mtime (16:45:14) matches exactly
+# when AWS_REGION was fixed - yet a later read showed "***" again with
+# no mtime change in between, which doesn't add up. Getting the raw,
+# unambiguous file content (full cat, byte count, every line matching
+# AWS_REGION with line numbers) to settle whether there's a duplicate
+# line, a parsing quirk, or something else. Makes no changes.
 
 on:
   workflow_dispatch:
@@ -29,46 +26,46 @@ jobs:
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         aws-region: ${{ secrets.AWS_REGION }}
 
-    - name: Get repo name
-      run: |
-        echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
-
-    - name: List ALL instances tagged for prod (not just [0])
-      run: |
-        echo "--- All running instances tagged ${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }} ---"
-        aws ec2 describe-instances \
-          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
-          --query "Reservations[].Instances[].{ID:InstanceId,IP:PublicIpAddress,Launched:LaunchTime}" \
-          --output table
-        echo "--- All instances (any state) with 'prod' anywhere in their Name tag ---"
-        aws ec2 describe-instances \
-          --filters "Name=tag:Name,Values=*prod*" \
-          --query "Reservations[].Instances[].{ID:InstanceId,IP:PublicIpAddress,State:State.Name,Name:Tags[?Key=='Name']|[0].Value}" \
-          --output table
-
     - name: Get ssh key
       run: |
         echo "${{ secrets.SSH_KEY }}" > ../id_ed25519
         chmod 600 ../id_ed25519
 
-    - name: Get ec2 instance IP (same query the deploy/fix workflows use)
+    - name: Get repo name
+      run: |
+        echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
+
+    - name: Get ec2 instance IP
       run: |
         PUBLIC_IP=$(aws ec2 describe-instances \
           --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
           --query "Reservations[0].Instances[0].PublicIpAddress" \
           --output text)
         echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
-        echo "Resolved PUBLIC_IP=$PUBLIC_IP"
 
-    - name: Check this box's actual current state
+    - name: Get unambiguous raw facts about .env
       run: |
         ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
         cd ~/prior-authorization-ai-backend
-        echo "--- hostname / instance id ---"
-        curl -s -m 3 http://169.254.169.254/latest/meta-data/instance-id
-        echo
-        echo "--- AWS_REGION and AWS_BUCKET_NAME right now ---"
-        grep -E '^AWS_REGION=|^AWS_BUCKET_NAME=' .env
-        echo "--- .env file mtime ---"
-        stat -c '%y' .env
+        echo "--- pwd ---"
+        pwd
+        echo "--- realpath .env ---"
+        realpath .env
+        echo "--- .env size in bytes and mtime ---"
+        stat --format='size=%s bytes, mtime=%y' .env
+        echo "--- md5sum of .env ---"
+        md5sum .env
+        echo "--- every line number matching AWS_REGION (grep -n) ---"
+        grep -n 'AWS_REGION' .env
+        echo "--- total line count ---"
+        wc -l .env
+        echo "--- xxd of just the AWS_REGION line(s), byte-exact ---"
+        grep -n '^AWS_REGION=' .env | while IFS=: read -r lineno rest; do
+          echo "line $lineno:"
+          sed -n "${lineno}p" .env | xxd | head -5
+        done
+        echo "--- is .env a symlink? ---"
+        ls -la .env
+        echo "--- does docker compose actually reference this exact .env path? ---"
+        cat compose.yml docker-compose.yml docker-compose.yaml 2>/dev/null | grep -B2 -A2 'env_file' | head -20
         EOF
