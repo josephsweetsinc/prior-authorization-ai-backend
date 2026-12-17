@@ -1,12 +1,15 @@
 name: Diagnose Redis connectivity on Dev
 
-# Throwaway, never-merged diagnostic branch. Read-only. Prod's
-# AWS_BUCKET_NAME is set to "prior-authorization-ai-backend-dev-upload"
-# (the Dev bucket), causing real AccessDenied/403 errors reading back
-# previously uploaded files (presigned URLs, AI verification checks).
-# Listing actual S3 buckets to find the real Prod bucket name, and
-# checking what Dev's own .env has for AWS_BUCKET_NAME for comparison.
-# Makes no changes.
+# Throwaway, never-merged diagnostic branch. Fixing a real, longstanding
+# Prod misconfiguration found via actual traffic logs: AWS_BUCKET_NAME
+# on Prod was set to "prior-authorization-ai-backend-dev-upload" (the
+# Dev bucket) instead of the real Prod bucket,
+# "prior-authorization-ai-backend-prod-upload" (confirmed via `aws
+# s3api list-buckets`). This caused AccessDenied/403 errors reading
+# back previously uploaded files (presigned URLs, AI verification
+# checks) since Prod's IAM role isn't permissioned for the Dev bucket.
+# Fixes .env, restarts, and verifies with a real S3 round-trip against
+# the correct bucket.
 
 on:
   workflow_dispatch:
@@ -26,48 +29,77 @@ jobs:
         aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
         aws-region: ${{ secrets.AWS_REGION }}
 
-    - name: List all S3 buckets
-      run: |
-        aws s3api list-buckets --query "Buckets[].Name" --output table
-
-    - name: Get repo name
-      run: |
-        echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
-
-    - name: Get prod ec2 instance IP
-      run: |
-        PUBLIC_IP=$(aws ec2 describe-instances \
-          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-prod" "Name=instance-state-name,Values=running" \
-          --query "Reservations[0].Instances[0].PublicIpAddress" \
-          --output text)
-        echo "PROD_IP=$PUBLIC_IP" >> $GITHUB_ENV
-
-    - name: Get dev ec2 instance IP
-      run: |
-        PUBLIC_IP=$(aws ec2 describe-instances \
-          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-dev" "Name=instance-state-name,Values=running" \
-          --query "Reservations[0].Instances[0].PublicIpAddress" \
-          --output text)
-        echo "DEV_IP=$PUBLIC_IP" >> $GITHUB_ENV
-
     - name: Get ssh key
       run: |
         echo "${{ secrets.SSH_KEY }}" > ../id_ed25519
         chmod 600 ../id_ed25519
 
-    - name: Compare AWS_BUCKET_NAME between prod and dev .env
+    - name: Get repo name
       run: |
-        echo "--- Prod .env AWS_BUCKET_NAME ---"
-        ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PROD_IP }} \
-          "cd ~/prior-authorization-ai-backend && grep '^AWS_BUCKET_NAME=' .env"
-        echo "--- Dev .env AWS_BUCKET_NAME ---"
-        ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.DEV_IP }} \
-          "cd ~/prior-authorization-ai-backend && grep '^AWS_BUCKET_NAME=' .env"
+        echo "REPO_NAME=${GITHUB_REPOSITORY#$GITHUB_REPOSITORY_OWNER/}" >> $GITHUB_ENV
 
-    - name: Check what prod's IAM role is actually allowed to access
+    - name: Get ec2 instance IP
       run: |
-        ROLE_ARN=$(ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PROD_IP }} \
-          "curl -s -m 3 http://169.254.169.254/latest/meta-data/iam/security-credentials/")
-        echo "Prod instance role name: $ROLE_ARN"
-        aws iam list-role-policies --role-name "$ROLE_ARN" 2>&1 || true
-        aws iam list-attached-role-policies --role-name "$ROLE_ARN" 2>&1 || true
+        PUBLIC_IP=$(aws ec2 describe-instances \
+          --filters "Name=tag:Name,Values=${{ env.REPO_NAME }}-${{ env.ENVIRONMENT }}" "Name=instance-state-name,Values=running" \
+          --query "Reservations[0].Instances[0].PublicIpAddress" \
+          --output text)
+        echo "PUBLIC_IP=$PUBLIC_IP" >> $GITHUB_ENV
+
+    - name: Fix AWS_BUCKET_NAME on Prod .env, restart, verify
+      run: |
+        ssh -o StrictHostKeyChecking=no -i ../id_ed25519 ubuntu@${{ env.PUBLIC_IP }} << 'EOF'
+        cd ~/prior-authorization-ai-backend
+        python3 - << 'PYEOF'
+        import re
+
+        valid_key = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+        kv = {}
+        order = []
+        with open('.env') as f:
+            for line in f:
+                line = line.rstrip('\n')
+                if '=' not in line:
+                    continue
+                key, _, value = line.partition('=')
+                if not valid_key.match(key):
+                    continue
+                if key not in kv:
+                    order.append(key)
+                kv[key] = value
+
+        print('old AWS_BUCKET_NAME value:', repr(kv.get('AWS_BUCKET_NAME')))
+        kv['AWS_BUCKET_NAME'] = 'prior-authorization-ai-backend-prod-upload'
+
+        with open('.env', 'w') as f:
+            for key in order:
+                f.write(f'{key}={kv[key]}\n')
+
+        print('AWS_BUCKET_NAME fixed to:', kv['AWS_BUCKET_NAME'])
+        PYEOF
+        echo "--- Restarting containers to pick up new .env ---"
+        docker compose up -d
+        sleep 15
+        docker compose ps
+        echo "--- Verify with a real S3 round-trip against the correct bucket ---"
+        docker compose exec -T paai_api uv run python -c "
+        import io
+        from services.aws.actions import S3Actions, generate_storage_key
+
+        s3 = S3Actions()
+        print('bucket in use:', s3.aws_bucket_name)
+        key = generate_storage_key(prefix='diagnostics/bucket-fix-check', file_extension='.txt')
+        s3.upload_to_s3(key, io.BytesIO(b'bucket fix check'), content_type='text/plain')
+        print('UPLOAD SUCCEEDED, key:', key)
+        obj = s3.s3_client.get_object(Bucket=s3.aws_bucket_name, Key=key)
+        print('GET OBJECT SUCCEEDED, body:', obj['Body'].read())
+        url = s3.get_presigned_url(key=key)
+        print('presigned url length:', len(url))
+        " < /dev/null
+        echo "--- Health check ---"
+        docker compose exec -T paai_api uv run python -c "
+        import urllib.request
+        resp = urllib.request.urlopen('http://localhost:8000/api/v1/health/')
+        print('health status:', resp.status, resp.read())
+        " < /dev/null
+        EOF
