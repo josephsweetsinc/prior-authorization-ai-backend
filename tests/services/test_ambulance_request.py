@@ -2,10 +2,12 @@
 
 from datetime import UTC, date, datetime, time
 from io import BytesIO
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import UploadFile
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from config.settings import Settings
 from dao import (
@@ -34,6 +36,7 @@ from models.ambulance_request import (
     TransportationType,
 )
 from models.incoming_fax import FaxDirection, FaxStatus
+from models.organization import Organization
 from models.request_access_log import PHIAccessAction
 from models.user import UserRole
 from schemas.ai_extraction import (
@@ -44,6 +47,8 @@ from schemas.ambulance_request import CreateAmbulanceRequestSchema
 from services.ai.extractor import AIExtractionService
 from services.ambulance_request import AmbulanceRequestService
 from services.aws.actions import S3Actions
+from services.fax.fax_service import FaxService
+from services.fax.ringcentral_client import RingCentralClient
 
 
 class TestAmbulanceRequestService:
@@ -257,6 +262,56 @@ class TestAmbulanceRequestService:
 
         with pytest.raises(AmbulanceRequestAllFilesUploadFailedException):
             await service.upload_files(files=files, user_id=user.id)
+
+    @pytest.mark.asyncio
+    async def test_attach_document_to_request_success(
+        self,
+        service: AmbulanceRequestService,
+        user_factory,
+        ambulance_request_factory,
+        db_session,
+    ):
+        """Test an admin attaching a document to an existing request."""
+        admin = await user_factory(email='admin@example.com')
+        provider = await user_factory(email='provider@example.com')
+        request = await ambulance_request_factory(user_id=provider.id)
+        await db_session.commit()
+
+        files = [
+            UploadFile(
+                filename='supporting-doc.pdf', file=BytesIO(b'content')
+            )
+        ]
+
+        result = await service.attach_document_to_request(
+            request_id=request.id,
+            files=files,
+            uploaded_by_user_id=admin.id,
+        )
+
+        assert len(result) == 1
+        assert result[0].filename == 'supporting-doc.pdf'
+        file_dao = RequestFileDAO(db_session)
+        attached = await file_dao.get_by_request_id(request.id)
+        assert len(attached) == 1
+        assert attached[0].uploaded_by_user_id == admin.id
+
+    @pytest.mark.asyncio
+    async def test_attach_document_to_request_not_found(
+        self,
+        service: AmbulanceRequestService,
+        user_factory,
+    ):
+        """Test attaching a document to a nonexistent request raises."""
+        admin = await user_factory(email='admin@example.com')
+        files = [UploadFile(filename='doc.pdf', file=BytesIO(b'content'))]
+
+        with pytest.raises(AmbulanceRequestNotFoundException):
+            await service.attach_document_to_request(
+                request_id=999999,
+                files=files,
+                uploaded_by_user_id=admin.id,
+            )
 
     @pytest.mark.asyncio
     async def test_upload_files_partial_success(
@@ -1362,6 +1417,33 @@ class TestGetCompletionStatus:
         assert status.can_submit is False
 
     @pytest.mark.asyncio
+    async def test_placeholder_patient_dob_blocks_submission(
+        self,
+        service: AmbulanceRequestService,
+        user_factory,
+        ambulance_request_factory,
+    ):
+        """Test that the 1900-01-01 placeholder DOB is treated as missing.
+
+        _build_draft_request_kwargs falls back to this sentinel when
+        the AI extractor couldn't find a DOB on the referral fax - a
+        draft created that way must not look submission-ready just
+        because some date is present.
+        """
+        user = await user_factory()
+        request = await ambulance_request_factory(
+            user_id=user.id,
+            patient_date_of_birth=date(1900, 1, 1),
+            form_number='CMS-13614',
+        )
+
+        status = await service.get_completion_status(request=request)
+
+        names = {item.name for item in status.missing_fields}
+        assert 'Patient Date of Birth' in names
+        assert status.can_submit is False
+
+    @pytest.mark.asyncio
     async def test_missing_ordering_physician_npi_blocks_submission(
         self,
         service: AmbulanceRequestService,
@@ -1799,6 +1881,51 @@ class TestCreateDraftRequestFromFax:
         assert files[0].file_size == 2048
         assert files[0].content_type == 'application/pdf'
         assert files[0].uploaded_by_user_id == admin.id
+
+    @pytest.mark.asyncio
+    async def test_draft_survives_the_session_closing_without_a_commit(
+        self,
+        db_session,
+        user_factory,
+        mock_ai_service_success,
+    ):
+        """Test the success path commits before returning.
+
+        The real Celery task runs this on its own session, closed
+        right after - a same-session test like the ones above can't
+        tell a flush (visible only within that transaction) from a
+        commit (visible to any other session on the same connection):
+        it would pass either way. This drives the call through a
+        second session bound to the same connection, exactly as the
+        worker does, so only a real commit makes the draft and its
+        RequestFile visible afterward.
+        """
+        await user_factory(email='admin@example.com', role=UserRole.ADMIN)
+        fax_dao = IncomingFaxDAO(db_session)
+        fax = await fax_dao.create(
+            provider_message_id='rc-draft-commit',
+            s3_key='faxes/inbound/rc-draft-commit.pdf',
+            content_type='application/pdf',
+            file_size=2048,
+        )
+        await db_session.commit()
+
+        worker_session_maker = async_sessionmaker(
+            bind=db_session.bind, expire_on_commit=False
+        )
+        async with worker_session_maker() as worker_session:
+            worker_service = self._make_service(
+                worker_session, mock_ai_service_success
+            )
+            draft = await worker_service.create_draft_request_from_fax(
+                fax.id
+            )
+        assert draft is not None
+
+        files = await RequestFileDAO(db_session).get_by_request_id(
+            request_id=draft.id
+        )
+        assert len(files) == 1
 
     @pytest.mark.asyncio
     async def test_concurrent_processing_does_not_duplicate_draft(
@@ -2425,6 +2552,229 @@ class TestRetryDraftFromFax:
         assert fax.status.value == 'matched'
 
 
+class TestReprocessFax:
+    """Test suite for AmbulanceRequestService.reprocess_fax()."""
+
+    @pytest.fixture(autouse=True)
+    def mock_process_inbound_fax_task(self):
+        """Prevent a successful retry from enqueueing a real Celery
+        task, which would try to reach a Redis broker that isn't
+        available in tests.
+        """  # noqa: D205
+        with patch(
+            'tasks.fax_processing.process_inbound_fax.delay'
+        ) as mock_delay:
+            yield mock_delay
+
+    @pytest.fixture(autouse=True)
+    def _reset_fax_intake_admin_email(self):
+        """Reset the fax intake admin email setting after each test."""
+        settings = Settings.load()
+        original = settings.ringcentral_settings.FAX_INTAKE_ADMIN_EMAIL
+        yield
+        settings.ringcentral_settings.FAX_INTAKE_ADMIN_EMAIL = original
+
+    @pytest.fixture
+    def mock_ai_service_success(self) -> MagicMock:
+        """Create a mock AIExtractionService reporting a successful
+        extraction.
+        """  # noqa: D205
+        mock = MagicMock(spec=AIExtractionService)
+        mock.extract_data_from_files = AsyncMock(
+            return_value=AIExtractionResponse(
+                extracted_data=ExtractedTransportationData(
+                    patient_first_name='Jane',
+                    patient_last_name='Roe',
+                    patient_date_of_birth=date(1990, 1, 1),
+                    patient_id='DA987654321HY',
+                    pickup_address='789 Main St',
+                    destination_address='321 Medical Dr',
+                ),
+                extraction_metadata={
+                    'status': 'success',
+                    'files_processed': '1',
+                },
+            )
+        )
+        return mock
+
+    @pytest.fixture
+    def mock_ringcentral_client(self) -> MagicMock:
+        """Create a mock RingCentralClient that successfully re-fetches
+        a message and its attachment.
+        """  # noqa: D205
+        mock = MagicMock(spec=RingCentralClient)
+        mock.get_message = AsyncMock(
+            return_value={
+                'from': {'phoneNumber': '+15551112222'},
+                'to': [{'phoneNumber': '+15553334444'}],
+                'faxPageCount': 2,
+                'attachments': [
+                    {'id': 'att-1', 'contentType': 'application/pdf'}
+                ],
+            }
+        )
+        mock.get_document_attachment = MagicMock(
+            side_effect=RingCentralClient.get_document_attachment
+        )
+        mock.download_attachment = AsyncMock(
+            return_value=(b'%PDF-1.4 fake content', 'application/pdf')
+        )
+        return mock
+
+    def _make_service(
+        self, db_session, mock_ai_service, mock_ringcentral_client
+    ) -> AmbulanceRequestService:
+        fax_service = FaxService(
+            db_session=db_session,
+            s3_actions=MagicMock(spec=S3Actions),
+            ringcentral_client=mock_ringcentral_client,
+        )
+        return AmbulanceRequestService(
+            db_session=db_session,
+            s3_actions=MagicMock(spec=S3Actions),
+            ai_extraction_service=mock_ai_service,
+            fax_service=fax_service,
+        )
+
+    @pytest.mark.asyncio
+    async def test_reprocess_failed_fax_succeeds(
+        self,
+        db_session,
+        user_factory,
+        mock_ai_service_success,
+        mock_ringcentral_client,
+    ):
+        """Test a FAILED fax (never got a document) can be reprocessed
+        into a draft once the underlying RingCentral issue is gone.
+        """  # noqa: D205
+        admin = await user_factory(
+            email='admin-reprocess-failed@example.com', role=UserRole.ADMIN
+        )
+        fax_dao = IncomingFaxDAO(db_session)
+        fax = await fax_dao.create(
+            provider_message_id='rc-reprocess-failed',
+            status=FaxStatus.FAILED,
+        )
+        await db_session.commit()
+
+        service = self._make_service(
+            db_session, mock_ai_service_success, mock_ringcentral_client
+        )
+        draft = await service.reprocess_fax(fax.id)
+
+        assert draft is not None
+        assert draft.status == RequestStatus.DRAFT
+        assert draft.user_id == admin.id
+
+        await db_session.refresh(fax)
+        assert fax.status.value == 'matched'
+        assert fax.s3_key
+
+    @pytest.mark.asyncio
+    async def test_reprocess_failed_fax_fails_again_leaves_failed(
+        self,
+        db_session,
+        mock_ai_service_success,
+        mock_ringcentral_client,
+    ):
+        """Test a FAILED fax whose retry hits the same error is left
+        at FAILED again, not silently dropped or stuck elsewhere.
+        """  # noqa: D205
+        mock_ringcentral_client.download_attachment.side_effect = (
+            httpx.ConnectTimeout('still timing out')
+        )
+        fax_dao = IncomingFaxDAO(db_session)
+        fax = await fax_dao.create(
+            provider_message_id='rc-reprocess-still-failing',
+            status=FaxStatus.FAILED,
+        )
+        await db_session.commit()
+
+        service = self._make_service(
+            db_session, mock_ai_service_success, mock_ringcentral_client
+        )
+        draft = await service.reprocess_fax(fax.id)
+
+        assert draft is None
+        await db_session.refresh(fax)
+        assert fax.status == FaxStatus.FAILED
+
+    @pytest.mark.asyncio
+    async def test_reprocess_stuck_processing_fax_succeeds(
+        self,
+        db_session,
+        user_factory,
+        mock_ai_service_success,
+        mock_ringcentral_client,
+    ):
+        """Test a fax a dead worker left stuck at PROCESSING can be
+        reclaimed and drafted.
+        """  # noqa: D205
+        admin = await user_factory(
+            email='admin-reprocess-stuck@example.com', role=UserRole.ADMIN
+        )
+        fax_dao = IncomingFaxDAO(db_session)
+        fax = await fax_dao.create(
+            provider_message_id='rc-reprocess-stuck',
+            s3_key='faxes/inbound/rc-reprocess-stuck.pdf',
+            status=FaxStatus.PROCESSING,
+        )
+        await db_session.commit()
+
+        service = self._make_service(
+            db_session, mock_ai_service_success, mock_ringcentral_client
+        )
+        draft = await service.reprocess_fax(fax.id)
+
+        assert draft is not None
+        assert draft.status == RequestStatus.DRAFT
+        assert draft.user_id == admin.id
+
+        await db_session.refresh(fax)
+        assert fax.status.value == 'matched'
+
+    @pytest.mark.asyncio
+    async def test_reprocess_not_found_raises(
+        self,
+        db_session,
+        mock_ai_service_success,
+        mock_ringcentral_client,
+    ):
+        """Test that reprocessing a nonexistent fax raises not-found."""
+        service = self._make_service(
+            db_session, mock_ai_service_success, mock_ringcentral_client
+        )
+
+        with pytest.raises(FaxNotFoundException):
+            await service.reprocess_fax(999999)
+
+    @pytest.mark.asyncio
+    async def test_reprocess_not_failed_or_processing_raises(
+        self,
+        db_session,
+        mock_ai_service_success,
+        mock_ringcentral_client,
+    ):
+        """Test that reprocessing a fax in any other state (e.g.
+        already matched) is rejected rather than reprocessed.
+        """  # noqa: D205
+        fax_dao = IncomingFaxDAO(db_session)
+        fax = await fax_dao.create(
+            provider_message_id='rc-reprocess-matched',
+            s3_key='faxes/inbound/rc-reprocess-matched.pdf',
+            status=FaxStatus.MATCHED,
+        )
+        await db_session.commit()
+
+        service = self._make_service(
+            db_session, mock_ai_service_success, mock_ringcentral_client
+        )
+
+        with pytest.raises(FaxNotRetryableException):
+            await service.reprocess_fax(fax.id)
+
+
 class TestGenerateCms1500Pdf:
     """Test suite for AmbulanceRequestService.generate_cms1500_pdf()."""
 
@@ -2586,6 +2936,38 @@ class TestPHIAccessLogging:
 
         entries = await self._entries(db_session, request.id)
         assert entries == []
+
+    @pytest.mark.asyncio
+    async def test_audit_failure_does_not_break_viewing_a_request(
+        self,
+        service: AmbulanceRequestService,
+        user_factory,
+        ambulance_request_factory,
+        db_session,
+    ):
+        """Test a failed audit insert doesn't stop the admin from
+        actually getting the request - _log_access's own rollback on
+        failure expires every object already loaded on the session
+        (user included), so reusing user.role afterward without
+        protecting against that crashes with a greenlet error instead
+        of just losing the audit entry.
+        """  # noqa: D205
+        admin = await user_factory(
+            email='phi-audit-admin@example.com', role=UserRole.ADMIN
+        )
+        request = await ambulance_request_factory(
+            user_id=admin.id, status=RequestStatus.SUBMITTED
+        )
+        await db_session.commit()
+        service._access_log_dao.create = AsyncMock(  # noqa: SLF001
+            side_effect=RuntimeError('audit table unavailable')
+        )
+
+        result = await service.get_request_by_id(
+            user=admin, request_id=request.id
+        )
+
+        assert result.id == request.id
 
     @pytest.mark.asyncio
     async def test_generate_call_sheet_pdf_logs_download(
@@ -2858,6 +3240,38 @@ class TestSubmitToNovitas:
             )
 
     @pytest.mark.asyncio
+    async def test_missing_rendering_provider_npi_raises(
+        self,
+        service: AmbulanceRequestService,
+        user_factory,
+        ambulance_request_factory,
+        db_session,
+    ):
+        """Test that a request can't be faxed to Novitas with a blank
+        rendering-provider NPI - whether because the owner has no
+        Organization profile at all, or one without an NPI set.
+        """  # noqa: D205
+        admin = await user_factory(
+            email='novitas-noorg-admin@example.com', role=UserRole.ADMIN
+        )
+        owner = await user_factory(email='novitas-noorg-owner@example.com')
+        request = await ambulance_request_factory(
+            user_id=owner.id, status=RequestStatus.APPROVED
+        )
+        await db_session.commit()
+        self._mock_can_submit(service)
+        Settings.load().ringcentral_settings.NOVITAS_FAX_NUMBER = (
+            '+15559990000'
+        )
+
+        with pytest.raises(AmbulanceRequestPDFGenerationException):
+            await service.submit_to_novitas(
+                request_id=request.id, user=admin
+            )
+
+        service._fax_service.send_outbound_fax.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_success_sends_fax_and_updates_status(
         self,
         service: AmbulanceRequestService,
@@ -2872,6 +3286,7 @@ class TestSubmitToNovitas:
             email='novitas-ok-admin@example.com', role=UserRole.ADMIN
         )
         owner = await user_factory(email='novitas-ok-owner@example.com')
+        db_session.add(Organization(user_id=owner.id, npi='1234567890'))
         request = await ambulance_request_factory(
             user_id=owner.id, status=RequestStatus.APPROVED
         )
@@ -2907,6 +3322,63 @@ class TestSubmitToNovitas:
         assert request.novitas_status == NovitasStatus.SUBMITTED
         assert request.novitas_fax_id == 42
         assert request.novitas_submitted_at is not None
+
+    @pytest.mark.asyncio
+    async def test_timeout_during_send_blocks_automatic_resend(
+        self,
+        service: AmbulanceRequestService,
+        user_factory,
+        ambulance_request_factory,
+        db_session,
+    ):
+        """Test a timed-out send is never silently retried.
+
+        RingCentral can accept and fax the PHI package and still time
+        out before we get the response - unlike a crash after the fax
+        is sent (test_recovers_from_crash_after_fax_sent_without_
+        resending), no IncomingFax record exists for that case to
+        recover from. A second attempt must not auto-resend on the
+        strength of novitas_status alone.
+        """
+        admin = await user_factory(
+            email='novitas-timeout-admin@example.com', role=UserRole.ADMIN
+        )
+        owner = await user_factory(
+            email='novitas-timeout-owner@example.com'
+        )
+        db_session.add(Organization(user_id=owner.id, npi='1234567890'))
+        request = await ambulance_request_factory(
+            user_id=owner.id, status=RequestStatus.APPROVED
+        )
+        await db_session.commit()
+        self._mock_can_submit(service)
+        Settings.load().ringcentral_settings.NOVITAS_FAX_NUMBER = (
+            '+15559990000'
+        )
+        service._pdf_generator_service = MagicMock()
+        service._pdf_generator_service.generate_novitas_cover_sheet_pdf.return_value = (  # noqa: E501
+            b'%PDF-cms'
+        )
+        service._file_dao.get_by_request_id = AsyncMock(return_value=[])
+        service._fax_service.send_outbound_fax = AsyncMock(
+            side_effect=TimeoutError('no response from RingCentral')
+        )
+
+        with pytest.raises(TimeoutError):
+            await service.submit_to_novitas(
+                request_id=request.id, user=admin
+            )
+
+        await db_session.refresh(request)
+        assert request.novitas_submission_attempted_at is not None
+        assert request.novitas_status == NovitasStatus.NOT_SUBMITTED
+
+        with pytest.raises(AmbulanceRequestInvalidStatusException):
+            await service.submit_to_novitas(
+                request_id=request.id, user=admin
+            )
+
+        service._fax_service.send_outbound_fax.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_recovers_from_crash_after_fax_sent_without_resending(
@@ -2976,6 +3448,7 @@ class TestSubmitToNovitas:
             email='novitas-docs-admin@example.com', role=UserRole.ADMIN
         )
         owner = await user_factory(email='novitas-docs-owner@example.com')
+        db_session.add(Organization(user_id=owner.id, npi='1234567890'))
         request = await ambulance_request_factory(
             user_id=owner.id, status=RequestStatus.APPROVED
         )

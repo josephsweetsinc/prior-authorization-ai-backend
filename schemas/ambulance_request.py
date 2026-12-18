@@ -234,9 +234,9 @@ class CreateAmbulanceRequestSchema(BaseModel):
     patient_first_name: Annotated[
         str,
         Field(
-            min_length=3,
-            max_length=15,
-            pattern=r'^[a-zA-Z]+$',
+            min_length=2,
+            max_length=30,
+            pattern=r"^[A-Za-z]+(?:[ '-][A-Za-z]+)*$",
             examples=['John'],
             description='Patient first name as it appears in the document',
         ),
@@ -244,9 +244,9 @@ class CreateAmbulanceRequestSchema(BaseModel):
     patient_last_name: Annotated[
         str,
         Field(
-            min_length=3,
-            max_length=15,
-            pattern=r'^[a-zA-Z]+$',
+            min_length=2,
+            max_length=30,
+            pattern=r"^[A-Za-z]+(?:[ '-][A-Za-z]+)*$",
             examples=['Doe'],
             description='Patient last name as it appears in the document',
         ),
@@ -431,18 +431,18 @@ class AmbulanceRequestResponseSchema(BaseModel):
     patient_first_name: Annotated[
         str,
         Field(
-            min_length=3,
-            max_length=15,
-            pattern=r'^[a-zA-Z]+$',
+            min_length=2,
+            max_length=30,
+            pattern=r"^[A-Za-z]+(?:[ '-][A-Za-z]+)*$",
             examples=['John'],
         ),
     ]
     patient_last_name: Annotated[
         str,
         Field(
-            min_length=3,
-            max_length=15,
-            pattern=r'^[a-zA-Z]+$',
+            min_length=2,
+            max_length=30,
+            pattern=r"^[A-Za-z]+(?:[ '-][A-Za-z]+)*$",
             examples=['Doe'],
         ),
     ]
@@ -780,9 +780,9 @@ class AdminUpdateRequestSchema(BaseModel):
         str | None,
         Field(
             default=None,
-            min_length=3,
-            max_length=15,
-            pattern=r'^[a-zA-Z]+$',
+            min_length=2,
+            max_length=30,
+            pattern=r"^[A-Za-z]+(?:[ '-][A-Za-z]+)*$",
             examples=['John'],
         ),
     ]
@@ -790,9 +790,9 @@ class AdminUpdateRequestSchema(BaseModel):
         str | None,
         Field(
             default=None,
-            min_length=3,
-            max_length=15,
-            pattern=r'^[a-zA-Z]+$',
+            min_length=2,
+            max_length=30,
+            pattern=r"^[A-Za-z]+(?:[ '-][A-Za-z]+)*$",
             examples=['Doe'],
         ),
     ]

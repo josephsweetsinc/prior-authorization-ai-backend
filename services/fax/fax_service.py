@@ -14,7 +14,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core.service import BaseService
 from dao import IncomingFaxDAO, RequestFileDAO
-from exceptions import FaxNotFoundException
+from exceptions import (
+    FaxNotFoundException,
+    FaxNotRetryableException,
+    FaxProviderException,
+)
 from models.incoming_fax import FaxDirection, FaxStatus, IncomingFax
 from schemas.fax import (
     IncomingFaxListResponseSchema,
@@ -332,6 +336,20 @@ class FaxService(BaseService):
         page_count: int | None = None
         try:
             message = await self._ringcentral_client.get_message(message_id)
+            if message.get('direction') == 'Outbound':
+                # Our own fax to Novitas (or any outbound send) shows up
+                # in the same account's message feed as the webhook
+                # that notified us of it - already recorded as its own
+                # OUTBOUND row by send_outbound_fax at send time, so
+                # there is nothing new to store here. Without this
+                # check, it would be ingested as a fresh patient
+                # referral and auto-drafted.
+                logger.info(
+                    'Fax message %s is Outbound (this account sent it) - '
+                    'not a new referral, skipping',
+                    message_id,
+                )
+                return None
             from_number = message.get('from', {}).get('phoneNumber')
             to_recipients = message.get('to', [])
             to_number = (
@@ -436,6 +454,140 @@ class FaxService(BaseService):
         await self._enqueue_with_retry(process_inbound_fax, fax.id)
         return fax
 
+    async def reprocess_failed_fax(self, fax_id: int) -> IncomingFax:
+        """Retry storing a fax that failed before ever getting a document.
+
+        FAILED means process_inbound_message's own attempt to fetch
+        the message, download the attachment, or upload it to S3
+        didn't succeed (e.g. a transient RingCentral timeout) - unlike
+        UNRESOLVED, there is no document yet for auto-drafting to
+        retry. Re-runs that same fetch/download/store sequence against
+        the original provider_message_id, and re-enqueues
+        auto-processing on success, same as a normal first-time
+        delivery. Left at FAILED again (not re-raised) if the retry
+        fails the same way, so this can be tried again without the
+        record itself ever disappearing.
+
+        Args:
+            fax_id: ID of the FAILED fax to retry.
+
+        Returns:
+            IncomingFax: The updated fax - RECEIVED if the retry
+                succeeded, FAILED again if it didn't.
+
+        Raises:
+            FaxNotRetryableException: If the fax is not currently
+                FAILED (e.g. already retried concurrently, or never
+                failed in the first place).
+
+        """
+        reclaimed = await self._fax_dao.reclaim_failed_for_retry(
+            fax_id=fax_id
+        )
+        if not reclaimed:
+            await self._session.rollback()
+            raise FaxNotRetryableException
+        await self._session.commit()
+        fax = reclaimed
+
+        try:
+            message = await self._ringcentral_client.get_message(
+                fax.provider_message_id
+            )
+            attachment = self._ringcentral_client.get_document_attachment(
+                message
+            )
+            if not attachment:
+                raise FaxProviderException(  # noqa: TRY003
+                    'Fax message has no document attachment'
+                )
+
+            content, content_type = (
+                await self._ringcentral_client.download_attachment(
+                    message_id=fax.provider_message_id,
+                    attachment_id=str(attachment['id']),
+                )
+            )
+            extension = (
+                '.pdf' if content_type == 'application/pdf' else '.tiff'
+            )
+            s3_key = generate_storage_key(
+                prefix=FAX_STORAGE_PREFIX,
+                file_extension=extension,
+            )
+            self._s3_actions.upload_to_s3(
+                s3_key,
+                io.BytesIO(content),
+                content_type,
+                metadata={'ringcentral_message_id': fax.provider_message_id},
+            )
+
+            fax.s3_key = s3_key
+            fax.content_type = content_type
+            fax.file_size = len(content)
+            await self._session.flush()
+            await self._session.commit()
+            await self._session.refresh(fax)
+        except Exception:
+            logger.exception(
+                'Retry of failed fax %s (message_id=%s) failed again; '
+                'leaving it at FAILED for another retry',
+                fax_id,
+                fax.provider_message_id,
+            )
+            await self._session.rollback()
+            failed_fax = await self._fax_dao.update_status(
+                fax_id=fax_id, status=FaxStatus.FAILED
+            )
+            await self._session.commit()
+            if not failed_fax:
+                raise FaxNotFoundException from None
+            return failed_fax
+
+        logger.info(
+            'Retry succeeded for fax %s (message_id=%s); re-enqueuing '
+            'auto-processing',
+            fax_id,
+            fax.provider_message_id,
+        )
+        from tasks.fax_processing import (  # noqa: PLC0415
+            process_inbound_fax,
+        )
+
+        await self._enqueue_with_retry(process_inbound_fax, fax.id)
+        return fax
+
+    async def reprocess_stuck_fax(self, fax_id: int) -> IncomingFax:
+        """Reclaim a fax a dead worker left stuck at PROCESSING.
+
+        A worker that crashed mid-auto-draft never reaches either the
+        normal onward states or the except-handler's UNRESOLVED
+        fallback in create_draft_request_from_fax, leaving the fax at
+        PROCESSING indefinitely - nothing else ever looks at a fax in
+        that state again. An admin uses this only after confirming
+        nothing is actually still processing it.
+
+        Args:
+            fax_id: ID of the stuck fax to reclaim.
+
+        Returns:
+            IncomingFax: The fax, moved back to RECEIVED.
+
+        Raises:
+            FaxNotRetryableException: If the fax is not currently
+                PROCESSING (already reclaimed by a concurrent call, or
+                not stuck in the first place).
+
+        """
+        reclaimed = await self._fax_dao.reclaim_stuck_processing(
+            fax_id=fax_id
+        )
+        if not reclaimed:
+            await self._session.rollback()
+            raise FaxNotRetryableException
+        await self._session.commit()
+        return reclaimed
+
     @staticmethod
     async def _enqueue_with_retry(task: Any, fax_id: int) -> None:
         """Enqueue a Celery task, retrying on a transient broker blip.
@@ -524,7 +676,7 @@ class FaxService(BaseService):
         Returns:
             IncomingFaxListResponseSchema: Paginated list of faxes.
 
-        """
+        """  # noqa: D205
         offset = max(0, page - 1) * limit
         faxes, total = await self._fax_dao.get_all(
             offset=offset,

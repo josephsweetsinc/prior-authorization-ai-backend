@@ -268,6 +268,78 @@ class IncomingFaxDAO(BaseDAO):
         await self._session.flush()
         return await self.get_by_id(fax_id)
 
+    async def reclaim_failed_for_retry(
+        self,
+        *,
+        fax_id: int,
+    ) -> IncomingFax | None:
+        """Atomically move a fax from FAILED back to RECEIVED.
+
+        FAILED means the original webhook delivery never even got as
+        far as storing a document (RingCentral timeout/error fetching
+        the message or attachment) - unlike UNRESOLVED, where a
+        document exists but auto-drafting didn't work out. Mirrors
+        reclaim_for_retry's concurrency guard.
+
+        Args:
+            fax_id: ID of the fax to reclaim.
+
+        Returns:
+            IncomingFax | None: The updated fax if this call won the
+                claim, or None if the fax was not at FAILED (already
+                reclaimed by a concurrent call, or not found).
+
+        """
+        stmt = (
+            update(IncomingFax)
+            .where(
+                IncomingFax.id == fax_id,
+                IncomingFax.status == FaxStatus.FAILED,
+            )
+            .values(status=FaxStatus.RECEIVED)
+        )
+        result = await self._session.execute(stmt)
+        if result.rowcount == 0:
+            return None
+        await self._session.flush()
+        return await self.get_by_id(fax_id)
+
+    async def reclaim_stuck_processing(
+        self,
+        *,
+        fax_id: int,
+    ) -> IncomingFax | None:
+        """Atomically move a fax from PROCESSING back to RECEIVED.
+
+        For a fax left at PROCESSING by a worker that died mid-
+        extraction (so it never reached either RECEIVED's normal
+        onward states or the except-handler's UNRESOLVED fallback) -
+        an admin confirms nothing is still actually running before
+        using this. Mirrors reclaim_for_retry's concurrency guard.
+
+        Args:
+            fax_id: ID of the fax to reclaim.
+
+        Returns:
+            IncomingFax | None: The updated fax if this call won the
+                claim, or None if the fax was not at PROCESSING
+                (already reclaimed by a concurrent call, or not found).
+
+        """
+        stmt = (
+            update(IncomingFax)
+            .where(
+                IncomingFax.id == fax_id,
+                IncomingFax.status == FaxStatus.PROCESSING,
+            )
+            .values(status=FaxStatus.RECEIVED)
+        )
+        result = await self._session.execute(stmt)
+        if result.rowcount == 0:
+            return None
+        await self._session.flush()
+        return await self.get_by_id(fax_id)
+
     async def link_to_request(
         self,
         *,
