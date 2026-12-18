@@ -26,6 +26,7 @@ from config.settings import Settings
 from dao import AmbulanceRequestDAO
 from models.ambulance_request import NovitasStatus, RequestStatus
 from models.incoming_fax import FaxStatus
+from models.organization import Organization
 from models.user import UserRole
 from schemas.ai_extraction import (
     AIExtractionResponse,
@@ -230,6 +231,13 @@ class TestEndToEndWorkflow:
         )
         reviewing_admin = await user_factory(
             email='reviewer@example.com', role=UserRole.ADMIN
+        )
+        # Represents this ambulance service's own rendering-provider
+        # identity for Novitas submissions - tied to the fax-intake
+        # admin since that's who owns a fax-originated draft, not any
+        # particular reviewer.
+        db_session.add(
+            Organization(user_id=fax_intake_admin.id, npi='1234567890')
         )
         await db_session.commit()
 

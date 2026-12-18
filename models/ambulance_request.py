@@ -340,6 +340,16 @@ class AmbulanceRequest(BaseIdMixin, BaseTimeStampMixin, SoftDelete):
         nullable=True,
         comment='When the Novitas PA package was faxed to Novitas',
     )
+    novitas_submission_attempted_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True),
+        nullable=True,
+        comment=(
+            'Set just before faxing the Novitas PA package, before '
+            'novitas_status moves to SUBMITTED - lets a retry after a '
+            'timed-out send detect that an earlier attempt may have '
+            'already reached Novitas, instead of resending'
+        ),
+    )
     novitas_fax_id: Mapped[int | None] = mapped_column(
         Integer,
         ForeignKey('incoming_faxes.id', ondelete='SET NULL'),

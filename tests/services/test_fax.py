@@ -244,6 +244,36 @@ class TestFaxService:
         mock_process_inbound_fax_task.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_process_inbound_message_skips_own_outbound_fax(
+        self,
+        service,
+        mock_s3_actions,
+        mock_ringcentral_client,
+        mock_process_inbound_fax_task,
+    ):
+        """Test that this account's own outbound fax (e.g. a Novitas
+        submission) isn't ingested as a new inbound referral.
+
+        send_outbound_fax already records it as its own OUTBOUND row
+        at send time - the webhook notifying us of the same message
+        is not a new referral to draft from.
+        """  # noqa: D205
+        mock_ringcentral_client.get_message = AsyncMock(
+            return_value={
+                'direction': 'Outbound',
+                'from': {'phoneNumber': '+15553334444'},
+                'to': [{'phoneNumber': '+15559990000'}],
+                'faxPageCount': 2,
+            }
+        )
+
+        fax = await service.process_inbound_message('rc-own-outbound')
+
+        assert fax is None
+        mock_s3_actions.upload_to_s3.assert_not_called()
+        mock_process_inbound_fax_task.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_process_inbound_message_retries_broker_blip(
         self, service, mock_process_inbound_fax_task
     ):
