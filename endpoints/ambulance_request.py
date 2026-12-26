@@ -80,6 +80,51 @@ async def upload_files(
 
 
 @ambulance_request_router.post(
+    '/{request_id}/files',
+    description=(
+        'Attach supporting documents directly to an existing request '
+        '(admin only)'
+    ),
+    summary='Attach documents to request',
+    response_model=list[FileUploadResponseSchema],
+)
+@timing_handler
+@exception_handler
+async def attach_document_to_request(
+    request_id: int,
+    files: Annotated[list[UploadFile], File()],
+    user: Annotated[User, Security(get_admin_user_from_token)],
+    service: Annotated[
+        AmbulanceRequestService, Depends(get_service(AmbulanceRequestService))
+    ],
+) -> list[FileUploadResponseSchema]:
+    """Attach documents directly to an existing request (admin only).
+
+    For a fax-originated draft (or any request) missing paperwork its
+    own intake didn't capture - an admin adds it here instead of the
+    provider's own upload-then-submit flow, which only works before a
+    request exists.
+
+    Args:
+        request_id: Request to attach the documents to.
+        files: List of files (PDF, DOC, DOCX, XLS, XLSX, max 10MB each).
+        user: Current authenticated admin user.
+        service: Ambulance request service.
+
+    Returns:
+        list[FileUploadResponseSchema]: List of attached files info.
+
+    Raises:
+        HTTPException: If the request does not exist or every file
+            fails to upload.
+
+    """
+    return await service.attach_document_to_request(
+        request_id=request_id, files=files, uploaded_by_user_id=user.id
+    )
+
+
+@ambulance_request_router.post(
     '/extraction',
     description='Step 2: Parse medical documents and get info from AI.',
     summary='Get info from documents by AI.',

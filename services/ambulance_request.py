@@ -1,5 +1,6 @@
+import contextlib
 import logging
-from datetime import UTC, datetime, time
+from datetime import UTC, date, datetime, time
 from io import BytesIO
 from typing import Any
 
@@ -77,7 +78,8 @@ logger = logging.getLogger(__name__)
 settings = Settings.load()
 
 # Validation constants
-MIN_NAME_LENGTH = 3
+# 2, not 3 - plenty of real given/family names are two letters (Li, Ng, ...).
+MIN_NAME_LENGTH = 2
 MIN_ADDRESS_LENGTH = 5
 EMPTY_FILE_SIZE = 0
 MIN_TOTAL_COUNT = 0
@@ -89,6 +91,11 @@ MIN_TOTAL_COUNT = 0
 # addresses, so a request can't be submitted on placeholder data.
 PLACEHOLDER_PATIENT_NAME = 'Unknown'
 PLACEHOLDER_PATIENT_ID = 'TBD'
+# patient_date_of_birth is non-nullable, so a sentinel date fills the
+# same role here as the 'Unknown'/'TBD' strings do above - 1900-01-01
+# predates this app's patients by a comfortable margin and is never a
+# real extracted DOB.
+PLACEHOLDER_PATIENT_DOB = date(1900, 1, 1)
 DEFAULT_ADMIN_LIMIT = 1000
 PRESIGNED_URL_EXPIRATION = 3600  # 1 hour in seconds
 US_PHONE_NUMBER_DIGIT_COUNT = 11  # Country code + area code + number
@@ -235,6 +242,7 @@ class AmbulanceRequestService(BaseService):
         self,
         file: UploadFile,
         user_id: int,
+        request_id: int | None = None,
     ) -> FileUploadResponseSchema:
         """Upload a file to S3 and create file record.
 
@@ -243,6 +251,11 @@ class AmbulanceRequestService(BaseService):
         Args:
             file: Uploaded file.
             user_id: ID of the user uploading the file.
+            request_id: Request to link the file to immediately. None
+                (the default) leaves it unlinked, for the provider
+                upload-then-submit flow where the request doesn't
+                exist yet - see create_request, which links these
+                later via RequestFileDAO.update_request_id.
 
         Returns:
             FileUploadResponseSchema: Uploaded file information.
@@ -275,12 +288,9 @@ class AmbulanceRequestService(BaseService):
             prefix=f'users/{user_id}/ambulance-requests',
         )
 
-        # Create file record (without request_id for now)
-        # We'll link it to request later in step 3
         # Use content_type determined by S3Actions
         request_file = await self._file_dao.create(
-            request_id=None,
-            # Temporary, will be updated when request is created
+            request_id=request_id,
             uploaded_by_user_id=user_id,
             filename=file.filename or 'unknown',
             s3_key=s3_key,
@@ -302,7 +312,11 @@ class AmbulanceRequestService(BaseService):
         )
 
     async def _extract_s3_keys(
-        self, *, files: list[UploadFile], user_id: int
+        self,
+        *,
+        files: list[UploadFile],
+        user_id: int,
+        request_id: int | None = None,
     ) -> list[FileUploadResponseSchema]:
         uploaded_files: list[FileUploadResponseSchema] = []
         errors: list[str] = []
@@ -311,7 +325,7 @@ class AmbulanceRequestService(BaseService):
         for file in files:
             try:
                 uploaded_file = await self.upload_file(
-                    file=file, user_id=user_id
+                    file=file, user_id=user_id, request_id=request_id
                 )
                 uploaded_files.append(uploaded_file)
             except (
@@ -366,6 +380,48 @@ class AmbulanceRequestService(BaseService):
         """
         return await self._extract_s3_keys(files=files, user_id=user_id)
 
+    async def attach_document_to_request(
+        self,
+        *,
+        request_id: int,
+        files: list[UploadFile],
+        uploaded_by_user_id: int,
+    ) -> list[FileUploadResponseSchema]:
+        """Attach one or more documents directly to an existing request.
+
+        For an admin filling a gap in a request's paperwork - most
+        often a fax-originated draft whose referral fax didn't include
+        everything needed, or an admin covering for an upload a
+        provider missed - rather than the provider's own upload-then-
+        submit flow (upload_files), which uploads unlinked and links
+        the files once the request itself is created.
+
+        Args:
+            request_id: Request to attach the documents to.
+            files: List of files (PDF, DOC, DOCX, XLS, XLSX).
+            uploaded_by_user_id: ID of the admin attaching the files.
+
+        Returns:
+            list[FileUploadResponseSchema]: Uploaded files info.
+
+        Raises:
+            AmbulanceRequestNotFoundException: If the request does not
+                exist.
+            AmbulanceRequestAllFilesUploadFailedException: If every
+                file failed to upload due to validation or storage
+                errors.
+
+        """
+        request = await self._request_dao.get_by_id(request_id)
+        if not request:
+            raise AmbulanceRequestNotFoundException
+
+        return await self._extract_s3_keys(
+            files=files,
+            user_id=uploaded_by_user_id,
+            request_id=request_id,
+        )
+
     @staticmethod
     def _build_draft_request_kwargs(
         extracted: ExtractedTransportationData,
@@ -393,7 +449,9 @@ class AmbulanceRequestService(BaseService):
             or TransportationType.AMBULANCE,
             'patient_first_name': extracted.patient_first_name or 'Unknown',
             'patient_last_name': extracted.patient_last_name or 'Unknown',
-            'patient_date_of_birth': extracted.patient_date_of_birth or today,
+            'patient_date_of_birth': (
+                extracted.patient_date_of_birth or PLACEHOLDER_PATIENT_DOB
+            ),
             'patient_id': extracted.patient_id or 'TBD',
             'date_of_transport': extracted.date_of_transport or today,
             'time_of_transport': extracted.time_of_transport or time(12, 0),
@@ -704,6 +762,7 @@ class AmbulanceRequestService(BaseService):
             )
             await self._session.flush()
             await self._session.refresh(draft_request)
+            await self._session.commit()
         except Exception:
             # PROCESSING was already committed above so the fax doesn't
             # sit at RECEIVED while extraction is in flight - but that
@@ -779,6 +838,48 @@ class AmbulanceRequestService(BaseService):
             await self._session.rollback()
             raise FaxNotRetryableException
         await self._session.commit()
+
+        return await self.create_draft_request_from_fax(fax_id)
+
+    async def reprocess_fax(self, fax_id: int) -> AmbulanceRequest | None:
+        """Manually reprocess a fax stuck at FAILED or PROCESSING.
+
+        Unlike retry_draft_from_fax (UNRESOLVED only - a document
+        exists but auto-drafting didn't produce a result), this covers
+        the two states that mean the fax never got a fair first
+        attempt: FAILED (RingCentral timeout/error before any document
+        was ever stored) and PROCESSING (a worker died mid-auto-draft,
+        leaving it claimed forever since nothing else looks at a fax
+        in that state again). An admin triggers this after confirming
+        whatever caused it is resolved (and, for PROCESSING, that
+        nothing is actually still running).
+
+        Args:
+            fax_id: ID of the FAILED or PROCESSING fax to reprocess.
+
+        Returns:
+            AmbulanceRequest | None: The created draft, or None if
+                extraction still didn't succeed (same as
+                create_draft_request_from_fax) - including when the
+                FAILED retry itself failed again, leaving the fax at
+                FAILED rather than RECEIVED.
+
+        Raises:
+            FaxNotFoundException: If the fax does not exist.
+            FaxNotRetryableException: If the fax is not currently
+                FAILED or PROCESSING.
+
+        """
+        fax = await self._incoming_fax_dao.get_by_id(fax_id)
+        if not fax:
+            raise FaxNotFoundException
+
+        if fax.status == FaxStatus.FAILED:
+            await self._fax_service.reprocess_failed_fax(fax_id)
+        elif fax.status == FaxStatus.PROCESSING:
+            await self._fax_service.reprocess_stuck_fax(fax_id)
+        else:
+            raise FaxNotRetryableException
 
         return await self.create_draft_request_from_fax(fax_id)
 
@@ -1006,7 +1107,8 @@ class AmbulanceRequestService(BaseService):
         if not request:
             raise AmbulanceRequestNotFoundException
         # User can see his own requests, or all if he is an admin
-        if request.user_id != user.id and user.role != UserRole.ADMIN:
+        is_admin = user.role == UserRole.ADMIN
+        if request.user_id != user.id and not is_admin:
             raise AmbulanceRequestPermissionException
 
         await self._log_access(
@@ -1014,12 +1116,22 @@ class AmbulanceRequestService(BaseService):
             user_id=user.id,
             action=PHIAccessAction.VIEW,
         )
+        # _log_access rolls back the session on failure (by design - a
+        # failed audit write must not block access to data the caller
+        # is already authorized to see), which expires every object
+        # already loaded on it, request included. Refreshing here
+        # avoids a MissingGreenlet crash the next time this method
+        # touches request.* below - is_admin was captured above
+        # specifically so user.role doesn't have the same problem.
+        # Best-effort: a request object that was never actually
+        # persisted (as in some unit tests) can't be refreshed either,
+        # but that was already the pre-existing behavior for such
+        # tests before this fix, not a new failure mode.
+        with contextlib.suppress(Exception):
+            await self._session.refresh(request)
 
         # If admin opens SUBMITTED request for the first time, change to PENDING
-        if (
-            user.role == UserRole.ADMIN
-            and request.status == RequestStatus.SUBMITTED
-        ):
+        if is_admin and request.status == RequestStatus.SUBMITTED:
             # Check if request was ever in PENDING status
             status_history = await self._status_history_dao.get_by_request_id(
                 request_id=request_id
@@ -1107,7 +1219,7 @@ class AmbulanceRequestService(BaseService):
         ]
 
         # Return different schemas based on user role
-        if user.role == UserRole.ADMIN:
+        if is_admin:
             return AdminRequestWithStatusHistorySchema(
                 id=request.id,
                 user_id=request.user_id,
@@ -1319,7 +1431,7 @@ class AmbulanceRequestService(BaseService):
             user_id=user_id,
         )
 
-    async def get_completion_status(  # noqa: PLR0912, C901
+    async def get_completion_status(  # noqa: PLR0912, PLR0915, C901
         self,
         request: AmbulanceRequest,
     ) -> CompletionStatusSchema:
@@ -1412,6 +1524,25 @@ class AmbulanceRequestService(BaseService):
             required_fields.append(
                 CompletionStatusItem(
                     name='Patient ID',
+                    status=CompletionStatus.COMPLETE,
+                )
+            )
+
+        if (
+            not request.patient_date_of_birth
+            or request.patient_date_of_birth == PLACEHOLDER_PATIENT_DOB
+        ):
+            required_fields.append(
+                CompletionStatusItem(
+                    name='Patient Date of Birth',
+                    status=CompletionStatus.MISSING,
+                    message='Patient date of birth is required',
+                )
+            )
+        else:
+            required_fields.append(
+                CompletionStatusItem(
+                    name='Patient Date of Birth',
                     status=CompletionStatus.COMPLETE,
                 )
             )
@@ -2287,7 +2418,7 @@ Necessity document, or "NO" if it is not."""
 
         return pdf_bytes
 
-    async def submit_to_novitas(
+    async def submit_to_novitas(  # noqa: C901, PLR0915
         self,
         request_id: int,
         user: User,
@@ -2369,6 +2500,25 @@ Necessity document, or "NO" if it is not."""
             await self._session.refresh(request)
             return AmbulanceRequestResponseSchema.model_validate(request)
 
+        # The other failure mode the above can't catch: send_outbound_fax
+        # itself times out (e.g. RingCentral accepted and faxed the PHI
+        # package but the HTTP response never arrived) - no IncomingFax
+        # row ever gets committed for the above recovery to find, yet
+        # Novitas may already have it. novitas_submission_attempted_at,
+        # set just below before the send and left in place on any
+        # failure, is the only durable record that an attempt happened;
+        # auto-resending a possibly-already-delivered PHI package on a
+        # retry is worse than requiring a human to check with Novitas
+        # and clear it first.
+        if request.novitas_submission_attempted_at is not None:
+            raise AmbulanceRequestInvalidStatusException(  # noqa: TRY003
+                'A previous submission attempt for this request may '
+                'have already reached Novitas (attempted at '
+                f'{request.novitas_submission_attempted_at}) but was '
+                'never confirmed. Verify with Novitas directly before '
+                'resubmitting.'
+            )
+
         completion_status = await self.get_completion_status(request=request)
         if not completion_status.can_submit:
             missing_items = (
@@ -2392,6 +2542,16 @@ Necessity document, or "NO" if it is not."""
         organization = await self._organization_dao.get_by_user_id(
             request.user_id
         )
+        if not organization or not organization.npi:
+            # generate_novitas_cover_sheet_pdf leaves the rendering
+            # provider's NPI/name/address blank rather than failing
+            # when organization is None - correct for a preview, but
+            # a package actually faxed to Novitas must never go out
+            # with that block empty.
+            raise AmbulanceRequestPDFGenerationException(  # noqa: TRY003
+                "The rendering provider's organization profile (with "
+                'NPI) must be set up before submitting to Novitas'
+            )
         cover_sheet_pdf_bytes = (
             self._pdf_generator_service.generate_novitas_cover_sheet_pdf(
                 request=request,
@@ -2432,6 +2592,15 @@ Necessity document, or "NO" if it is not."""
                     f'to Novitas.'
                 ) from exc
             attachments.append((file.filename, content, content_type))
+
+        # Recorded before the send, not after: if send_outbound_fax
+        # itself times out waiting on RingCentral's response, this is
+        # the only trace that an attempt was made at all, since no
+        # IncomingFax row exists yet for the recovery check above to
+        # find on a retry.
+        request.novitas_submission_attempted_at = datetime.now(UTC)
+        await self._session.flush()
+        await self._session.commit()
 
         fax = await self._fax_service.send_outbound_fax(
             to_number=novitas_fax_number,

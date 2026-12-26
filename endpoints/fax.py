@@ -77,9 +77,13 @@ async def fax_webhook(
         )
 
     expected_secret = settings.ringcentral_settings.WEBHOOK_SECRET
+    # hmac.compare_digest raises TypeError (not a False comparison) on a
+    # str argument with non-ASCII characters - a malformed token must
+    # fail as 401 Unauthorized, not bubble up as an unhandled 500.
     if (
         not expected_secret
         or not token
+        or not token.isascii()
         or not hmac.compare_digest(token, expected_secret)
     ):
         raise FaxWebhookUnauthorizedException
@@ -223,4 +227,46 @@ async def retry_fax_draft(
 
     """
     await ambulance_request_service.retry_draft_from_fax(fax_id)
+    return await fax_service.get_fax(fax_id)
+
+
+@fax_router.post(
+    '/{fax_id}/reprocess',
+    description=(
+        'Reprocess a fax stuck at FAILED (never got a document) or '
+        'PROCESSING (a worker died mid-draft) (admin only)'
+    ),
+    summary='Reprocess fax',
+    response_model=IncomingFaxResponseSchema,
+)
+@exception_handler
+async def reprocess_fax(
+    fax_id: int,
+    user: Annotated[User, Security(get_admin_user_from_token)],
+    ambulance_request_service: Annotated[
+        AmbulanceRequestService, Depends(get_service(AmbulanceRequestService))
+    ],
+    fax_service: Annotated[FaxService, Depends(get_service(FaxService))],
+) -> IncomingFaxResponseSchema:
+    """Reprocess a fax stuck at FAILED or PROCESSING (admin only).
+
+    FAILED means the original delivery never even got as far as
+    storing a document (a RingCentral error/timeout); PROCESSING means
+    a worker died mid-auto-draft and left the fax claimed forever,
+    since nothing else looks at a fax in that state again. Unlike
+    retry-draft (UNRESOLVED only), use this after confirming whatever
+    caused the FAILED/PROCESSING state is resolved - and, for
+    PROCESSING, that nothing is actually still running.
+
+    Args:
+        fax_id: ID of the FAILED or PROCESSING fax to reprocess.
+        user: Current authenticated admin user.
+        ambulance_request_service: Ambulance request service.
+        fax_service: Fax service.
+
+    Returns:
+        IncomingFaxResponseSchema: The fax's state after reprocessing.
+
+    """
+    await ambulance_request_service.reprocess_fax(fax_id)
     return await fax_service.get_fax(fax_id)

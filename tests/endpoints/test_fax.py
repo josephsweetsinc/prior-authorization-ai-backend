@@ -99,6 +99,24 @@ class TestFaxWebhookEndpoint:
 
         assert response.status_code == 401
 
+    def test_webhook_rejects_non_ascii_token_with_401(
+        self, client: TestClient
+    ):
+        """Test a malformed (non-ASCII) token is a 401, not a 500.
+
+        hmac.compare_digest raises TypeError (not a False comparison)
+        on a str argument with non-ASCII characters - that must still
+        surface as an auth failure, not an unhandled server error.
+        """
+        settings = Settings.load()
+        settings.ringcentral_settings.WEBHOOK_SECRET = 'configured-secret'
+
+        response = client.post(
+            '/Prod/api/v1/fax/webhook?token=%C3%A4', json={}
+        )
+
+        assert response.status_code == 401
+
     def test_webhook_accepts_correct_secret(self, client: TestClient):
         """Test that a request with the correct shared secret is accepted."""
         settings = Settings.load()
